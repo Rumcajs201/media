@@ -9,7 +9,7 @@
 
 // Parsed by GitHub Actions only; intentionally not used at runtime.
 static const char* TB_FW_VERSION =
-  "2026.10.27.05-START-UI-F997-TEST";
+  "2026.12.11.27.10-BLE-CLOSE-TEST";
 
 // ============================================================
 // TrackBox Gen2 - Stoneridge SE5000 diagnostic tester
@@ -213,6 +213,18 @@ bool speedPollingEnabled = false;
 bool speedValid = false;
 bool diagnosticsPaused = false;
 bool expectedDisconnect = false;
+
+// Controlled shutdown: never infer the remote has disconnected from the
+// disconnect() return value. This code waits for the GAP onDisconnect callback.
+static const uint32_t BLE_CLOSE_CONFIRM_TIMEOUT_MS = 10000UL;
+static const uint32_t BLE_RECONNECT_COOLDOWN_MS = 60000UL;
+volatile bool bleWasConnected = false;
+volatile bool bleGapDisconnectSeen = false;
+volatile uint32_t bleLastGapDisconnectMs = 0;
+volatile int bleLastGapReason = -1;
+bool bleClosePending = false;
+bool bleCloseUnconfirmed = false;
+uint32_t bleCloseStartedMs = 0;
 bool speedTimedOut = false;
 bool speedPayloadInvalid = false;
 bool manualOdoPending = false;
@@ -680,6 +692,45 @@ void closeItsSession()
   transportConfigured = false;
 }
 
+// Begin one controlled shutdown only. Returning from disconnect() does not
+// prove the SE5000 has observed the disconnection. Never auto-reconnect.
+void beginControlledBleClose(const char* reason)
+{
+  if (bleClosePending || bleCloseUnconfirmed) return;
+  diagnosticsPaused = true;
+  speedPollingEnabled = false;
+  state = ST_ERROR;
+  expectedDisconnect = true;
+  bleClosePending = true;
+  bleCloseStartedMs = millis();
+  Serial.printf("BLE CLOSE BEGIN: %s\n", reason);
+
+  closeItsSession(); // ITS 0xFF, at most once per configured ITS session.
+
+  // The peer may disconnect while the GATT close write is in progress.
+  if (bleGapDisconnectSeen)
+  {
+    Serial.println("BLE GAP disconnect already received during ITS close");
+    return;
+  }
+  if (client == nullptr || !client->isConnected())
+  {
+    bleClosePending = false;
+    bleCloseUnconfirmed = true;
+    Serial.println("BLE close not confirmed; retry blocked");
+    return;
+  }
+
+  const bool issued = client->disconnect();
+  Serial.printf("BLE disconnect command issued=%d (not a confirmation)\n", (int)issued);
+  if (!issued && !bleGapDisconnectSeen)
+  {
+    bleClosePending = false;
+    bleCloseUnconfirmed = true;
+    Serial.println("BLE disconnect command failed; retry blocked");
+  }
+}
+
 void showF902Trace()
 {
   // Four concise lines fit SH1106 128x64 and can be photographed.
@@ -733,10 +784,7 @@ void stopDiagnosticPolling(const char* reason)
     return;
   }
   // Any other fault: close ITS and BLE immediately, as in 26.21.
-  expectedDisconnect = true;
-  closeItsSession();
-  if (client != nullptr && client->isConnected())
-    client->disconnect();
+  beginControlledBleClose(reason);
   showMessage("TrackBox RX SAFE", String(reason),
               String("FIFO:")+fifoFrames+" PAR:"+traceParseCount,
               String("CR:")+creditEvents+" TX:"+traceF912TxOk,
@@ -1399,6 +1447,9 @@ class TachoClientCallbacks
     NimBLEClient* pClient
   ) override
   {
+    bleWasConnected = true;
+    bleGapDisconnectSeen = false;
+    bleLastGapReason = -1;
     Serial.println(
       "*** BLE CONNECTED ***"
     );
@@ -1415,6 +1466,9 @@ class TachoClientCallbacks
       reason
     );
 
+    bleGapDisconnectSeen = true;
+    bleLastGapDisconnectMs = millis();
+    bleLastGapReason = reason;
     disconnected = true;
   }
 
@@ -2508,6 +2562,13 @@ bool startEverything()
   disconnected = false;
   expectedDisconnect = false;
   diagnosticsPaused = false;
+  bleWasConnected = false;
+  bleGapDisconnectSeen = false;
+  bleLastGapDisconnectMs = 0;
+  bleLastGapReason = -1;
+  bleClosePending = false;
+  bleCloseUnconfirmed = false;
+  bleCloseStartedMs = 0;
   traceParseCount = 0;
   traceBadChecksum = 0;
   traceF902TxOk = 0;
@@ -2628,39 +2689,61 @@ bool startEverything()
 
 void restartConnection()
 {
-  Serial.println();
-  Serial.println(
-    "=== RESTART CONNECTION ==="
-  );
+  Serial.println("=== MANUAL RESTART CONNECTION ===");
 
+  if (f902GraceUntilMs != 0)
+  {
+    showMessage("BLE WAIT", "F902 grace active", "Nie lacze ponownie");
+    return;
+  }
+  if (bleClosePending || bleCloseUnconfirmed)
+  {
+    showMessage("BLE STOP", bleClosePending ? "Czekam na GAP" : "Brak potw. GAP",
+                "Retry ZABLOKOWANY", "Nie resetuj tacho");
+    return;
+  }
 
   if (client != nullptr)
   {
     if (client->isConnected())
     {
-      // Gracefully close the ITS diagnostic transport BEFORE BLE drop.
-      expectedDisconnect = true;
-      closeItsSession();
-      client->disconnect();
+      // First BACK only requests a controlled close; it NEVER immediately
+      // deletes the client or starts a new connection.
+      beginControlledBleClose("MANUAL BACK");
+      showMessage("BLE CLOSING", "ITS + GAP stop", "Czekam na potw.",
+                  "BACK po 60 s");
+      return;
     }
-
-    delay(200);
-
-    NimBLEDevice::deleteClient(
-      client
-    );
-
+    if (bleWasConnected && !bleGapDisconnectSeen)
+    {
+      bleCloseUnconfirmed = true;
+      showMessage("BLE STOP", "Brak onDisconnect", "Retry ZABLOKOWANY");
+      return;
+    }
+    if (bleWasConnected &&
+        (uint32_t)(millis() - bleLastGapDisconnectMs) <
+          BLE_RECONNECT_COOLDOWN_MS)
+    {
+      const uint32_t remaining =
+        (BLE_RECONNECT_COOLDOWN_MS -
+         (uint32_t)(millis() - bleLastGapDisconnectMs) + 999UL) / 1000UL;
+      showMessage("BLE COOLDOWN", "Potw. rozlaczenie",
+                  String("BACK za ") + remaining + " s", "Bez auto-retry");
+      return;
+    }
+    // Delete only after confirmed GAP disconnect (or never connected).
+    if (!NimBLEDevice::deleteClient(client))
+    {
+      showMessage("BLE STOP", "deleteClient FAILED", "Retry ZABLOKOWANY");
+      bleCloseUnconfirmed = true;
+      return;
+    }
     client = nullptr;
   }
-
 
   diagService = nullptr;
   diagFifo = nullptr;
   diagCredits = nullptr;
-
-
-  delay(300);
-
   startEverything();
 }
 
@@ -2769,7 +2852,7 @@ void setup()
   // No Wi-Fi or new diagnostic identifiers are initialized in normal mode.
   showMessage(
     "TrackBox G2",
-    "START UI 27.05",
+    "BLE SAFE 27.10",
     "F90B/F99A/F997",
     "BLE TEST"
   );
@@ -2882,10 +2965,7 @@ void loop()
       (int32_t)(millis() - f902GraceUntilMs) >= 0)
   {
     f902GraceUntilMs = 0;
-    expectedDisconnect = true;
-    closeItsSession();
-    if (client != nullptr && client->isConnected())
-      client->disconnect();
+    beginControlledBleClose("F902 TIMEOUT");
     showF902Trace();
     Serial.printf("F902 trace FINAL TX:%lu RX:%lu CRC:%lu LATE:%lu BAD:%lu RTT:%lu/%lu ms\\n",
                   (unsigned long)traceF902TxOk,
@@ -2895,6 +2975,18 @@ void loop()
                   (unsigned long)traceF902Unexpected,
                   (unsigned long)traceF902LastRttMs,
                   (unsigned long)traceF902MaxRttMs);
+  }
+
+  // GAP confirmation is mandatory before any new BLE connection.
+  if (bleClosePending && !bleGapDisconnectSeen &&
+      (uint32_t)(millis() - bleCloseStartedMs) >
+        BLE_CLOSE_CONFIRM_TIMEOUT_MS)
+  {
+    bleClosePending = false;
+    bleCloseUnconfirmed = true;
+    Serial.println("BLE GAP DISCONNECT TIMEOUT: retry locked");
+    showMessage("BLE STOP", "Brak onDisconnect", "Retry ZABLOKOWANY",
+                "Nie resetuj tacho");
   }
 
   // Restore normal dashboard after the F997 diagnostic display expires.
@@ -3094,7 +3186,18 @@ void loop()
     disconnected = false;
     overspeedActive = false;
     overspeedLastShownSec = 0xFFFFFFFFUL;
-    if (expectedDisconnect || diagnosticsPaused)
+    if (bleClosePending || bleCloseUnconfirmed)
+    {
+      bleClosePending = false;
+      bleCloseUnconfirmed = false;
+      expectedDisconnect = false;
+      Serial.printf("BLE GAP confirmed reason=%d; manual cooldown 60 s\n",
+                    (int)bleLastGapReason);
+      showMessage("BLE CLOSED", "onDisconnect OK",
+                  String("reason: ") + (int)bleLastGapReason,
+                  "BACK po 60 s", "Bez auto-retry");
+    }
+    else if (expectedDisconnect || diagnosticsPaused)
     {
       expectedDisconnect = false;
       // Retain RX SAFE fault diagnostics, do not replace with BLE lost.
