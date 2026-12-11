@@ -1,8 +1,8 @@
-name: Build TrackBox G2 firmware
+name: TEST TrackBox G2 27.10 BLE close guard (branch only)
 
 on:
   push:
-    branches: [main]
+    branches: [test/trackbox-27-10-ble-close-guard]
     paths:
       - "trackbox-g2/TrackBox_Gen2/**"
       - ".github/workflows/trackbox-g2-build.yml"
@@ -32,6 +32,10 @@ jobs:
           arduino-cli lib update-index
           arduino-cli lib install "U8g2"
           arduino-cli lib install "NimBLE-Arduino@2.5.1"
+
+      - name: Source guard static tests
+        run: |
+          python3 trackbox-g2/tests/ble_close_guard_static.py
 
       - name: Compile TrackBox Gen2
         run: |
@@ -92,13 +96,12 @@ jobs:
           VERSION="$(cat trackbox-g2/firmware/version.txt)"
           git commit -m "TrackBox G2 firmware $VERSION [skip ci]"
 
-          # The main branch can move while the ESP32 build is running.
-          # Replay our firmware publication commit on top of the latest main
-          # instead of failing with a non-fast-forward push.
+          # Publish ONLY to the isolated test branch; NEVER change main/OTA.
+          test "$GITHUB_REF_NAME" = "test/trackbox-27-10-ble-close-guard"
           for attempt in 1 2 3 4 5; do
-            git fetch origin main
-            git rebase origin/main
-            if git push origin HEAD:main; then
+            git fetch origin "$GITHUB_REF_NAME"
+            git rebase "origin/$GITHUB_REF_NAME"
+            if git push origin "HEAD:$GITHUB_REF_NAME"; then
               echo "Published TrackBox G2 firmware $VERSION"
               exit 0
             fi
