@@ -36,6 +36,10 @@ jobs:
             test "$(git hash-object trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino)" = "db9f053add7fec3a04e61b2c98a2b11142196497"
           elif grep -q '2026.12.28.27.11-ITS-SAFE-TEST' trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino; then
             python3 trackbox-g2/tests/its_safe_27_11_host.py
+          elif grep -q '2026.12.28.27.12-FLIGHT-REC-TEST' trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino; then
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/flight_recorder_27_12_test.cpp -o /tmp/recorder_test
+            /tmp/recorder_test
+            python3 -c 'from pathlib import Path; s=Path("trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino").read_text(); assert s.count("startEverything();")==1 and "if(diagPermitBack())startEverything();" in s and s.index("if(!diagStart())")<s.index("const bool found=findTachograph()") and "deleteAllBonds()" not in s and s.count("client->disconnect()")==1'
           else
             echo "Firmware version has no dedicated PR checks; compile still required."
           fi
