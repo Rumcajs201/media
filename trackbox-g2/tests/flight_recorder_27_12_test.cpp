@@ -106,7 +106,7 @@ int main(){
   std::cout<<"PASS warm reset preserves recent trace and blocks automatic reconnect\n";
   // A stable idle application allows bounded flash checkpoints.
   fakeTime=122000;state=ST_ODOMETER_OK;transportConfigured=true;diagnosticsPaused=false;
-  diagLog(EV_TX_BEGIN,0xF912);diagService();
+  diagLog(EV_TX_BEGIN,0xF912);diagRecorderService();
   assert(diagRead("live",diagFlash)&&diagFlash.lastTx==0xF912);
   reboot(ESP_RST_POWERON,true);
   assert(diagBootCount==3&&diagArchiveValid&&diagArchived.source==2&&diagArchived.lastTx==0xF912&&diagDirty);

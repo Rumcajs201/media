@@ -162,7 +162,7 @@ static void diagFinish(bool clean,bool preserveEarlier=false) {
   }
   if(diagArchiveValid)diagDump(diagArchived);
 }
-static void diagService() {
+static void diagRecorderService() {
   if(!diagRunActive)return;
   const uint32_t now=millis();
   if(now-diagLastHeartbeat>=5000UL) {

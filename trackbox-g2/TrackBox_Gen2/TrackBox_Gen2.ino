@@ -3076,7 +3076,7 @@ void loop()
   processRx();
   processCreditReturn();
   consumeGapDisconnect();
-  diagService();
+  diagRecorderService();
   if(diagRunActive&&!diagStorageOk&&!diagnosticsPaused)stopDiagnosticPolling("REC NVS FAIL");
   // No fabricated credits. A stalled transport is closed after a bounded wait.
   if (!diagnosticsPaused && transportConfigured && tachoCredits <= 0)
