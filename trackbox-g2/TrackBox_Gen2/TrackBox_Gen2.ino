@@ -6,10 +6,14 @@
 #include <sys/time.h>
 #include <time.h>
 #include <stdlib.h>
+#include <Preferences.h>
+#include <esp_system.h>
+#include <esp_attr.h>
+#include "TrackBoxFlightRecorder.h"
 
 // Parsed by GitHub Actions only; intentionally not used at runtime.
 static const char* TB_FW_VERSION =
-  "2026.12.28.27.11-ITS-SAFE-TEST";
+  "2026.12.28.27.12-FLIGHT-REC-TEST";
 
 // ============================================================
 // TrackBox Gen2 - Stoneridge SE5000 diagnostic tester
@@ -434,6 +438,8 @@ void showMessage(
 }
 
 
+#include "TrackBoxDiagRuntime.h"
+
 void showDiagReady()
 {
   drawHeader("TrackBox G2 DIAG");
@@ -699,14 +705,18 @@ void closeItsSession()
   itsCloseResult = ITS_CLOSE_FAILED; // fail closed before write
   if (client == nullptr || !client->isConnected() || diagCredits == nullptr) return;
   const uint8_t closeCommand = 0xFF;
+  diagLog(EV_CLOSE_WRITE,0xFF,0xFFFF);
   const bool ok = diagCredits->writeValue(&closeCommand, 1, true);
   if (ok) itsCloseResult = ITS_CLOSE_ATT_OK;
+  diagLog(EV_CLOSE_WRITE,0xFF,ok?1:0);
   Serial.printf("ITS close 0xFF ATT=%s (not ITS ACK)\n", ok ? "OK" : "FAILED");
 }
 
 void beginControlledBleClose(const char* reason)
 {
   if (bleClosePending || bleCloseUnconfirmed) return;
+  diagReason(reason);
+  diagLog(EV_CLOSE_BEGIN);
   diagnosticsPaused = true;
   speedPollingEnabled = false;
   speedValid = false;
@@ -737,7 +747,9 @@ void serviceControlledBleClose()
     bleCloseStartedMs = now;
     if (client != nullptr && client->isConnected())
     {
+      diagLog(EV_GAP_CMD,0,0xFFFF);
       bool issued = client->disconnect();
+      diagLog(EV_GAP_CMD,0,issued?1:0);
       Serial.printf("BLE disconnect issued=%d (not a confirmation)\n", (int)issued);
     }
     // If isConnected()==false still await the actual GAP callback.
@@ -747,6 +759,8 @@ void serviceControlledBleClose()
   {
     bleClosePending = false;
     bleCloseUnconfirmed = true;
+    diagLog(EV_TIMEOUT,0x0001);
+    diagFinish(false);
     Serial.println("BLE GAP timeout: retry locked");
     showMessage("BLE STOP", "Brak onDisconnect", "Retry ZABLOKOWANY",
                 "Nie resetuj tacho");
@@ -767,6 +781,8 @@ void showF902Trace()
 void stopDiagnosticPolling(const char* reason)
 {
   if (diagnosticsPaused) return;
+  diagReason(reason);
+  diagLog(EV_FAULT);
   diagnosticsPaused = true;
   speedPollingEnabled = false;
   speedRetryPending = false;
@@ -973,6 +989,7 @@ void speedReadFailed(uint8_t nrc, bool timeout, bool invalid)
     // Keep ST_WAIT_SPEED so no other request overlaps; accept a matching late positive.
     if (f902GraceUntilMs == 0)
     {
+      diagLog(EV_TIMEOUT,0xF902);
       f902TimeoutLastValidAgeMs = speedLastOkMs ? millis() - speedLastOkMs : 0;
       f902GraceUntilMs = millis() + F902_PASSIVE_GRACE_MS;
       overspeedActive = false;
@@ -1124,11 +1141,10 @@ bool giveCreditsToTacho(uint8_t count)
   Serial.print("TX Credits -> Tacho: ");
   Serial.println(count);
 
-  return diagCredits->writeValue(
-    &count,
-    1,
-    true
-  );
+  diagLog(EV_CREDIT_TX,count);
+  const bool ok=diagCredits->writeValue(&count,1,true);
+  diagLog(EV_CREDIT_RESULT,count,ok?1:0);
+  return ok;
 }
 
 
@@ -1187,6 +1203,8 @@ bool sendDiagPacket(
   printHex("TX APP: ", data, length);
   printHex("TX FIFO: ", framed, framedLength);
 
+  const uint16_t reqCode=diagFrameCode(data,length,true);
+  diagLog(EV_TX_BEGIN,reqCode);
   bool ok =
     diagFifo->writeValue(
       framed,
@@ -1208,6 +1226,7 @@ bool sendDiagPacket(
   {
     Serial.println("FIFO WRITE FAILED");
   }
+  diagLog(EV_TX_RESULT,reqCode,ok?1:0);
 
   return ok;
 }
@@ -1739,7 +1758,10 @@ bool connectTachograph()
     "Connecting SE5000..."
   );
 
-  if (!client->connect(address))
+  diagLog(EV_CONNECT_BEGIN);
+  const bool linkOk=client->connect(address);
+  diagLog(EV_CONNECT_RESULT,linkOk?1:0);
+  if (!linkOk)
   {
     Serial.println(
       "CONNECT FAILED"
@@ -1773,8 +1795,10 @@ bool connectTachograph()
     "Securing BLE..."
   );
 
+  diagLog(EV_SECURE_BEGIN);
   bool secure =
     client->secureConnection();
+  diagLog(EV_SECURE_RESULT,secure?1:0);
   traceSecureOk = secure;
 
   Serial.print(
@@ -2423,6 +2447,7 @@ void processRx()
   // Grace retains ST_WAIT_SPEED; parse only normally matched replies.
   // During closure discard queued FIFO and do not return credits.
   if (!pending || diagnosticsPaused || bleGapDisconnectSeen) return;
+  diagLog(EV_RX_FRAME,diagFrameCode(local,len,false),(uint16_t)len);
 
   // Preserve the known working 23.11 single-packet [01 01] decoder
   // and its raw KWP fallback. Never silently accept a continuation.
@@ -2468,6 +2493,7 @@ void processCredits()
   portEXIT_CRITICAL(&creditMux);
   if (rejected)
   {
+    diagLog(EV_CREDIT_RX,0xFF);
     itsPeerClosed = true;
     if (bleClosePending || bleCloseUnconfirmed) itsCloseResult = ITS_CLOSE_PEER;
     else if (!diagnosticsPaused) stopDiagnosticPolling("CREDIT CLOSED");
@@ -2486,6 +2512,7 @@ void processCredits()
   if (count)
   {
     tachoCredits += (int32_t)count;
+    diagLog(EV_CREDIT_RX,(uint16_t)(count>65535?65535:count));
     Serial.printf("RX credits +%lu total=%d\\n",
                   (unsigned long)count, tachoCredits);
     if (transportConfigured && tachoCredits > 0 && !firstReadSent)
@@ -2652,17 +2679,26 @@ bool startEverything()
   retryOdometerPending = false;
 
 
-  if (!findTachograph())
+  if(!diagStart()) {
+    diagnosticsPaused=true;state=ST_ERROR;diagShowIdle();return false;
+  }
+  diagLog(EV_SCAN_BEGIN);
+  const bool found=findTachograph();
+  diagLog(EV_SCAN_RESULT,found?1:0,lastScanRounds);
+  if (!found)
   {
     if (failedConnectAttempts < 3) failedConnectAttempts++;
     nextManualAttemptAt = millis() + (15000UL << (failedConnectAttempts - 1));
     state = ST_ERROR;
+    diagnosticsPaused=true;
+    diagReason("SCAN NIE ZNAL.");diagLog(EV_FAULT);
+    diagFinish(!diagPriorDirty,diagPriorDirty&&diagArchiveValid);
     showMessage(
       "SE5000 NIE ZNAL.",
       String("Skan ") + lastScanRounds +
         "/3: " + (lastScanElapsedMs / 1000) + "s",
       String("BLE dev: ") + lastScanDevices,
-      "CONF=clear bonds",
+      "CONF=LOG",
       "BACK=retry"
     );
     return false;
@@ -2677,19 +2713,26 @@ bool startEverything()
     nextManualAttemptAt = millis() + (15000UL << (failedConnectAttempts - 1));
     if (client != nullptr && (client->isConnected() || bleWasConnected))
       beginControlledBleClose("BLE/SECURITY FAILED");
+    else {
+      diagnosticsPaused=true;bleCloseUnconfirmed=true;
+      diagReason("CONNECT NIEPEWNY");diagLog(EV_FAULT);diagFinish(false);
+    }
 
     showMessage(
       "TrackBox G2",
       "BLE / Security",
       "FAILED",
-      "CONF=clear bonds",
-      "BACK=retry"
+      "CONF=LOG",
+      "Brak auto-retry"
     );
     return false;
   }
 
 
-  if (!setupDiagnosticTransport())
+  diagLog(EV_ITS_SETUP,0,0xFFFF);
+  const bool itsOk=setupDiagnosticTransport();
+  diagLog(EV_ITS_SETUP,0,itsOk?1:0);
+  if (!itsOk)
   {
     state = ST_ERROR;
     if (failedConnectAttempts < 3) failedConnectAttempts++;
@@ -2782,7 +2825,7 @@ void restartConnection()
   diagService = nullptr;
   diagFifo = nullptr;
   diagCredits = nullptr;
-  startEverything();
+  if(diagPermitBack())startEverything();
 }
 
 
@@ -2886,11 +2929,12 @@ void setup()
   }
 
 
-  // Diagnostic build identity shown before executing the exact F912 sequence.
+  diagBoot();
+  // Diagnostic build identity; boot never starts a BLE session.
   // No Wi-Fi or new diagnostic identifiers are initialized in normal mode.
   showMessage(
     "TrackBox G2",
-    "ITS SAFE 27.11",
+    "REC 27.12",
     "F90B/F99A/F997",
     "BLE TEST"
   );
@@ -2968,9 +3012,12 @@ void setup()
 
 
   delay(300);
-
-
-  startEverything();
+  // Boot is receive-idle only. A held button at boot is not a new press.
+  lastBack=digitalRead(PIN_BACK);
+  lastConfirm=digitalRead(PIN_CONFIRM);
+  lastEncoderPush=digitalRead(PIN_ENC_PUSH);
+  diagnosticsPaused=true;state=ST_ERROR;
+  diagShowIdle();
 }
 
 
@@ -2982,6 +3029,7 @@ void consumeGapDisconnect()
 {
   if (!disconnected) return;
   disconnected = false;
+  diagLog(EV_GAP_EVENT,(uint16_t)bleLastGapReason,(uint16_t)itsCloseResult);
   const bool hadClose = bleClosePending || bleCloseUnconfirmed;
   bleClosePending = false;
   bleGapCommandPending = false;
@@ -3001,11 +3049,14 @@ void consumeGapDisconnect()
   if (!itsSafe || (!hadClose && itsOpenAttempted))
   {
     bleCloseUnconfirmed = true;
+    if(!diagRtc.reason[0])diagReason("NIEOCZEKIWANY GAP");
+    diagLog(EV_FAULT);diagFinish(false);
     Serial.printf("BLE GAP reason=%d, ITS close unknown: retry LOCKED\n", (int)bleLastGapReason);
     showMessage("BLE STOP", "ITS zamkn. niepewne", "Retry ZABLOKOWANY", "Nie resetuj tacho");
     return;
   }
   bleCloseUnconfirmed = false;
+  diagFinish(true);
   Serial.printf("BLE GAP reason=%d, ITS result=%d; manual cooldown 60s\n",
                 (int)bleLastGapReason, (int)itsCloseResult);
   showMessage("BLE CLOSED", itsCloseResult == ITS_CLOSE_ATT_OK ? "ITS ATT OK / GAP OK" : "GAP OK",
@@ -3025,6 +3076,8 @@ void loop()
   processRx();
   processCreditReturn();
   consumeGapDisconnect();
+  diagService();
+  if(diagRunActive&&!diagStorageOk&&!diagnosticsPaused)stopDiagnosticPolling("REC NVS FAIL");
   // No fabricated credits. A stalled transport is closed after a bounded wait.
   if (!diagnosticsPaused && transportConfigured && tachoCredits <= 0)
   {
@@ -3129,6 +3182,7 @@ void loop()
   if (state == ST_WAIT_TIME &&
       (uint32_t)(millis() - requestStartMs) > TIME_TIMEOUT_MS + F902_PASSIVE_GRACE_MS)
   {
+    diagLog(EV_TIMEOUT,0xF90B);
     timeSyncFailed("F90B timeout; keep data session");
   }
 
@@ -3183,6 +3237,7 @@ void loop()
   if (!diagnosticsPaused && state == ST_WAIT_DAILY &&
       (uint32_t)(millis() - requestStartMs) > DAILY_DRIVE_TIMEOUT_MS)
   {
+    diagLog(EV_TIMEOUT,0xF99A);
     dailyDriveUnavailable("F99A timeout"); // no retry or BLE reset
   }
 
@@ -3203,6 +3258,7 @@ void loop()
   if (!diagnosticsPaused && state == ST_WAIT_REST &&
       (uint32_t)(millis() - requestStartMs) > REST_PROBE_TIMEOUT_MS)
   {
+    diagLog(EV_TIMEOUT,0xF997);
     Serial.println("F997 one-shot TIMEOUT; no retry");
     finishRestProbe("F997 TIMEOUT", "Brak odpowiedzi",
                     "Bez powtarzania", "START bez zmian", "");
@@ -3313,23 +3369,10 @@ void loop()
         lastConfirm,
         confirmChangeMs))
   {
-    // The tachograph erased pairing; ESP32 may retain old keys.
-    // Never erase silently: CONFIRM does it only on scan failure.
-    if (!bleClosePending && !bleCloseUnconfirmed && failedConnectAttempts < 3 &&
-        (nextManualAttemptAt == 0 || (int32_t)(millis() - nextManualAttemptAt) >= 0) &&
-        (client == nullptr || (!client->isConnected() && (!bleWasConnected ||
-         (bleGapDisconnectSeen && millis() - bleLastGapDisconnectMs >= BLE_RECONNECT_COOLDOWN_MS)))) &&
-        state == ST_ERROR && (scanNotFound || blePairingFailed))
+    // While stopped, CONFIRM is read-only log review, never bond erase.
+    if (diagnosticsPaused || state == ST_ERROR || client == nullptr || !client->isConnected())
     {
-      bool ok = NimBLEDevice::deleteAllBonds();
-      Serial.printf("ESP bonds erased: %s\n", ok ? "YES" : "NO");
-      showMessage(
-        "TrackBox BLE RESET",
-        ok ? "Bonds cleared" : "Bonds failure",
-        "Ponowny skan..."
-      );
-      delay(600);
-      restartConnection();
+      diagShowLog();
     }
     else if (!diagnosticsPaused &&
              (state == ST_DIAG_READY ||
