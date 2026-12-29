@@ -10,6 +10,9 @@ static bool diagManualPermit=false, diagDirty=false, diagPriorDirty=false;
 static uint32_t diagBootCount=0, diagLastCheckpoint=0, diagLastHeartbeat=0;
 static int32_t diagBootReason=0;
 static uint16_t diagPage=0;
+struct BootNote {uint32_t boot;int32_t reason;uint8_t dirty;uint8_t reserved[3];};
+static BootNote bootNotes[8]{};
+static uint8_t bootNoteCount=0;
 
 static const char* resetLabel(int32_t r) {
   switch(r) {
@@ -74,7 +77,7 @@ static void diagReason(const char* reason) {
 }
 static void diagDump(const Trace& t) {
   if(!valid(t))return;
-  Serial.printf("REC 27.12 boot=%lu startReset=%ld endReset=%ld uptime=%lu ms source=%u reason=%s lastTX=%04X lastRX=%04X GAP=%ld ITS=%u minHeap=%lu\n",
+  Serial.printf("REC 27.13 boot=%lu startReset=%ld endReset=%ld uptime=%lu ms source=%u reason=%s lastTX=%04X lastRX=%04X GAP=%ld ITS=%u minHeap=%lu\n",
     (unsigned long)t.boot,(long)t.bootReason,(long)t.endResetReason,(unsigned long)t.uptimeMs,
     t.source,t.reason,(unsigned)t.lastTx,(unsigned)t.lastRx,(long)t.gapReason,t.closeResult,(unsigned long)t.minHeap);
   for(uint16_t i=0;i<t.count;i++){
@@ -112,6 +115,21 @@ static void diagBoot() {
   diagBootCount=oldBoot+1; if(!diagBootCount)diagBootCount=1;
   if(diagStorageOk && diagPrefs.putUInt("boots",diagBootCount)!=sizeof(uint32_t))diagStorageOk=false;
   diagPriorDirty=diagDirty;
+  if(diagStorageOk) {
+    constexpr size_t bytes=sizeof(bootNotes);
+    if(diagPrefs.getBytesLength("boots8")==bytes &&
+       diagPrefs.getBytes("boots8",bootNotes,bytes)==bytes) {
+      for(uint8_t i=0;i<8;i++)if(bootNotes[i].boot)bootNoteCount++;
+    }
+    for(int i=7;i>0;i--)bootNotes[i]=bootNotes[i-1];
+    bootNotes[0]={diagBootCount,diagBootReason,(uint8_t)diagDirty,{0,0,0}};
+    if(bootNoteCount<8)bootNoteCount++;
+    if(diagPrefs.putBytes("boots8",bootNotes,bytes)!=bytes)diagStorageOk=false;
+    for(uint8_t i=0;i<bootNoteCount;i++)
+      Serial.printf("REC BOOT HISTORY boot=%lu reset=%ld (%s) dirty=%u\n",
+        (unsigned long)bootNotes[i].boot,(long)bootNotes[i].reason,
+        resetLabel(bootNotes[i].reason),bootNotes[i].dirty);
+  }
   diagGate.reset(diagDirty,millis());
   initialize(diagRtc,diagBootCount,diagBootReason);
   diagRtc.freeHeap=esp_get_free_heap_size();
@@ -179,25 +197,26 @@ static void diagRecorderService() {
   }
 }
 static void diagShowIdle() {
-  showMessage("REC 27.12",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
+  showMessage("REC 27.13",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
     !diagStorageOk?"NVS BLAD - STOP":diagDirty?"Sesja niezamknieta":"BLE czeka na BACK",
     "CONF = LOG",!diagStorageOk?"Nie lacz":diagDirty?"BACK po 60s":"BACK na postoju");
 }
 static void diagShowLog() {
   const Trace& t=diagArchiveValid?diagArchived:diagRtc;
   if(!valid(t) || !t.started) {
-    showMessage("REC 27.12",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
+    showMessage("REC 27.13",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
       "Brak zapisu sesji",diagDirty?"Sesja niezamknieta":"BLE nieaktywny","BACK na postoju");
     return;
   }
-  const uint16_t pages=2+(t.count+2)/3;
+  const uint16_t eventPages=(t.count+2)/3;
+  const uint16_t pages=3+eventPages+(bootNoteCount+2)/3;
   uint16_t page=diagPage++%pages;
   if(page==0) {
     char l1[40],l2[32],l3[24];
     snprintf(l1,sizeof(l1),"BOOT %lu R:%ld",(unsigned long)diagBootCount,(long)diagBootReason);
     snprintf(l2,sizeof(l2),"UP:%lus SRC:%s",(unsigned long)(t.uptimeMs/1000),t.source==1?"RTC":t.source==2?"NVS":"STOP");
     snprintf(l3,sizeof(l3),"TX:%04X RX:%04X",(unsigned)t.lastTx,(unsigned)t.lastRx);
-    showMessage("REC 27.12 LOG",l1,l2,l3,"CONF = dalej");
+    showMessage("REC 27.13 LOG",l1,l2,l3,"CONF = dalej");
     diagDump(t);
   } else if(page==1) {
     char l2[24],l3[24],l4[24];
@@ -208,13 +227,28 @@ static void diagShowLog() {
     snprintf(l4,sizeof(l4),"MIN HEAP:%lu",(unsigned long)t.minHeap);
     String why(t.reason);
     showMessage("REC OSTATNI BLAD",why.substring(0,21),l2,l3,l4);
+  } else if(page==2+eventPages) {
+    showMessage("REC RESET ARCHIWUM",String("BOOT SESJI:")+t.boot,
+      String("START:")+resetLabel(t.bootReason),
+      String("KONIEC:")+(t.endResetReason<0?"BRAK":resetLabel(t.endResetReason)),"CONF=dalej");
+  } else if(page>2+eventPages) {
+    char lines[3][23]={{0}};
+    for(uint8_t j=0;j<3;j++) {
+      uint16_t idx=(page-3-eventPages)*3+j;
+      if(idx>=bootNoteCount)break;
+      snprintf(lines[j],sizeof(lines[j]),"%lu R:%u D:%u",(unsigned long)bootNotes[idx].boot,
+        (unsigned)(uint8_t)bootNotes[idx].reason,(unsigned)(bootNotes[idx].dirty!=0));
+    }
+    showMessage("REC RESTARTY",lines[0],lines[1],lines[2],"CONF=dalej");
   } else {
     char lines[3][23]={{0}};
     for(uint16_t j=0;j<3;j++){
       int32_t idx=(int32_t)t.count-1-(page-2)*3-j;
       if(idx<0)break;
       const Event& e=at(t,(uint16_t)idx);
-      snprintf(lines[j],sizeof(lines[j]),"%lus %s %04X",(unsigned long)(e.ms/1000),eventName(e.kind),e.code);
+      if(e.kind==EV_TX_RESULT||e.kind==EV_CREDIT_RESULT||e.kind==EV_CLOSE_WRITE)
+        snprintf(lines[j],sizeof(lines[j]),"%lus %s %04X/%04X",(unsigned long)(e.ms/1000),eventName(e.kind),e.code,e.aux);
+      else snprintf(lines[j],sizeof(lines[j]),"%lus %s %04X",(unsigned long)(e.ms/1000),eventName(e.kind),e.code);
     }
     showMessage("REC ZDARZENIA",lines[0],lines[1],lines[2],"CONF = dalej");
   }
@@ -246,3 +280,4 @@ static uint16_t diagFrameCode(const uint8_t* data,size_t len,bool tx) {
   if(tx&&len>=4&&data[0]==0x81)return data[3];
   return data[sid];
 }
+

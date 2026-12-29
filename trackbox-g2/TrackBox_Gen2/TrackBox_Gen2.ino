@@ -10,10 +10,12 @@
 #include <esp_system.h>
 #include <esp_attr.h>
 #include "TrackBoxFlightRecorder.h"
+#include "TrackBoxGattGuard.h"
+#include "host/ble_gatt.h"
 
 // Parsed by GitHub Actions only; intentionally not used at runtime.
 static const char* TB_FW_VERSION =
-  "2026.12.28.27.12-FLIGHT-REC-TEST";
+  "2026.12.29.27.13-GATT-ASYNC-TEST";
 
 // ============================================================
 // TrackBox Gen2 - Stoneridge SE5000 diagnostic tester
@@ -230,6 +232,9 @@ static const uint32_t ITS_CLOSE_SETTLE_MS = 1000UL; // experimental, not an ITS 
 enum ItsCloseResult { ITS_CLOSE_NONE, ITS_CLOSE_ATT_OK, ITS_CLOSE_PEER, ITS_CLOSE_FAILED };
 ItsCloseResult itsCloseResult = ITS_CLOSE_NONE;
 bool bleGapCommandPending = false;
+bool bleCloseWriteStarted = false;
+bool bleGapScheduled = false;
+bool gattTransportFailed = false;
 uint32_t bleGapCommandAt = 0;
 uint32_t nextManualAttemptAt = 0;
 uint8_t failedConnectAttempts = 0;
@@ -343,6 +348,8 @@ portMUX_TYPE creditMux =
 volatile uint32_t creditReceivedPending = 0;
 volatile bool creditCounterOverflow = false;
 volatile bool creditRejected = false;
+volatile bool creditMalformed = false;
+uint32_t diagCreditGranted = 0, diagCreditUsed = 0;
 
 
 // ============================================================
@@ -439,6 +446,78 @@ void showMessage(
 
 
 #include "TrackBoxDiagRuntime.h"
+
+// 2.5.1 native GATT callback, no NimBLETaskData wait in loop().
+static tbgatt::Guard gattGuard;
+static portMUX_TYPE gattMux=portMUX_INITIALIZER_UNLOCKED;
+void stopDiagnosticPolling(const char* reason);
+static bool gattBusy() {
+  portENTER_CRITICAL(&gattMux); bool busy=gattGuard.busy(); portEXIT_CRITICAL(&gattMux);
+  return busy;
+}
+static int gattWriteCB(uint16_t conn, const struct ble_gatt_error* error,
+                      struct ble_gatt_attr* attr, void* arg) {
+  (void)attr;
+  const uint32_t ticket=(uint32_t)(uintptr_t)arg;
+  portENTER_CRITICAL(&gattMux);
+  gattGuard.finish(ticket,conn,error?error->status:-1);
+  portEXIT_CRITICAL(&gattMux);
+  return 0; // callback records only; no GATT calls, display, logging, or flash here
+}
+static bool submitGatt(tbgatt::Kind kind, NimBLERemoteCharacteristic* ch,
+                       const uint8_t* data, uint16_t len, uint16_t code) {
+  if(gattTransportFailed||bleGapDisconnectSeen||!client||!client->isConnected()||!ch||!data||!len)return false;
+  const uint16_t conn=client->getConnHandle();
+  portENTER_CRITICAL(&gattMux); uint32_t ticket=gattGuard.begin(kind,conn,code,millis()); portEXIT_CRITICAL(&gattMux);
+  if(!ticket)return false;
+  // ble_gattc_write_flat copies the payload before returning.
+  int rc=ble_gattc_write_flat(conn,ch->getHandle(),data,len,gattWriteCB,(void*)(uintptr_t)ticket);
+  if(rc!=0) {portENTER_CRITICAL(&gattMux);gattGuard.finish(ticket,conn,rc);portEXIT_CRITICAL(&gattMux);}
+  // Both an accepted request and immediate submit error are resolved by serviceGattWrite.
+  return true;
+}
+static void markGattFault(const char* reason) {
+  gattTransportFailed=true;
+  itsCloseResult=ITS_CLOSE_FAILED;
+  if(!diagnosticsPaused)stopDiagnosticPolling(reason);
+  else {diagReason(reason);diagLog(EV_FAULT);}
+}
+static void serviceGattWrite() {
+  tbgatt::Outcome out{};
+  portENTER_CRITICAL(&gattMux); auto wait=gattGuard.poll(millis(),out); portEXIT_CRITICAL(&gattMux);
+  if(wait==tbgatt::Wait::Soft) {
+    diagLog(EV_TIMEOUT,0xA005);markGattFault("GATT WAIT >5S");
+    showMessage("GATT WAIT","STOP zapytan","Czekam na stos","Bez auto-retry");
+  } else if(wait==tbgatt::Wait::Hard) {
+    diagLog(EV_TIMEOUT,0xA035);markGattFault("GATT WAIT >35S");
+    bleClosePending=false;bleCloseUnconfirmed=true;diagFinish(false);
+    showMessage("GATT STOP","Brak wyniku GATT","CONF=LOG","Nie resetuj tacho");
+  } else if(wait==tbgatt::Wait::Done) {
+    bool ok=out.status==0||out.status==BLE_HS_EDONE;
+    uint8_t ev=out.kind==tbgatt::FIFO?EV_TX_RESULT:out.kind==tbgatt::CREDIT?EV_CREDIT_RESULT:EV_CLOSE_WRITE;
+    // aux is the actual NimBLE status (0 = success), not a boolean.
+    diagLog(ev,out.code,(uint16_t)out.status);
+    Serial.printf("GATT result kind=%u code=%04X rc=%d time=%lu ms late=%d\n",
+      (unsigned)out.kind,out.code,out.status,(unsigned long)out.elapsed,out.late);
+    if(!ok||out.late) {
+      markGattFault(out.kind==tbgatt::FIFO?"FIFO GATT FAIL":out.kind==tbgatt::CREDIT?"CREDIT GATT FAIL":"CLOSE GATT FAIL");
+      return;
+    }
+    if(out.kind==tbgatt::FIFO) {
+      --tachoCredits; ++diagCreditUsed;
+      if(out.code==0xF902)++traceF902TxOk;
+      else if(out.code==0xF912)++traceF912TxOk;
+      else if(out.code==0x81)++traceStartTxOk;
+      else if(out.code==0xF99A)++dailyDriveTxCount;
+      requestStartMs=millis(); // application response timer begins only after ATT completion
+    } else if(out.kind==tbgatt::CLOSE && !gattTransportFailed)itsCloseResult=ITS_CLOSE_ATT_OK;
+  }
+}
+static void abandonGattOnGap() {
+  portENTER_CRITICAL(&gattMux);bool pending=gattGuard.busy();gattGuard.abandon();portEXIT_CRITICAL(&gattMux);
+  if(pending) {gattTransportFailed=true;itsCloseResult=ITS_CLOSE_FAILED;diagLog(EV_TIMEOUT,0xA016);}
+}
+
 
 void showDiagReady()
 {
@@ -699,17 +778,14 @@ void showSpeedAndOdometer()
 // ATT Write Response is NOT confirmation of remote ITS application teardown.
 void closeItsSession()
 {
-  transportConfigured = false;
-  if (itsPeerClosed) { itsCloseResult = ITS_CLOSE_PEER; return; }
-  if (!itsOpenAttempted || itsCloseResult != ITS_CLOSE_NONE) return;
-  itsCloseResult = ITS_CLOSE_FAILED; // fail closed before write
-  if (client == nullptr || !client->isConnected() || diagCredits == nullptr) return;
-  const uint8_t closeCommand = 0xFF;
+  transportConfigured=false;
+  if(itsPeerClosed){itsCloseResult=ITS_CLOSE_PEER;return;}
+  if(!itsOpenAttempted||itsCloseResult!=ITS_CLOSE_NONE)return;
+  itsCloseResult=ITS_CLOSE_FAILED; // no confirmed close until actual ATT callback
+  if(gattTransportFailed||bleGapDisconnectSeen||!client||!client->isConnected()||!diagCredits)return;
+  const uint8_t closeCommand=0xFF;
   diagLog(EV_CLOSE_WRITE,0xFF,0xFFFF);
-  const bool ok = diagCredits->writeValue(&closeCommand, 1, true);
-  if (ok) itsCloseResult = ITS_CLOSE_ATT_OK;
-  diagLog(EV_CLOSE_WRITE,0xFF,ok?1:0);
-  Serial.printf("ITS close 0xFF ATT=%s (not ITS ACK)\n", ok ? "OK" : "FAILED");
+  if(!submitGatt(tbgatt::CLOSE,diagCredits,&closeCommand,1,0xFF))gattTransportFailed=true;
 }
 
 void beginControlledBleClose(const char* reason)
@@ -732,15 +808,27 @@ void beginControlledBleClose(const char* reason)
   expectedDisconnect = true;
   bleClosePending = true;
   Serial.printf("BLE CLOSE BEGIN: %s\n", reason);
-  closeItsSession();
-  bleCloseStartedMs = millis();
-  bleGapCommandAt = bleCloseStartedMs + ITS_CLOSE_SETTLE_MS;
-  bleGapCommandPending = true;
+  // Do not issue another write while an ATT operation is outstanding.
+  bleCloseStartedMs=millis();
+  bleCloseWriteStarted=false;bleGapScheduled=false;
+  bleGapCommandAt=0;
+  bleGapCommandPending=false;
 }
 void serviceControlledBleClose()
 {
-  if (!bleClosePending || bleGapDisconnectSeen) return;
+  if (!bleClosePending || bleGapDisconnectSeen || gattBusy()) return;
   uint32_t now = millis();
+  if(!bleCloseWriteStarted) {
+    bleCloseWriteStarted=true;
+    closeItsSession();
+    return;
+  }
+  // After ATT completion, give the remote application time to settle.
+  if(!bleGapScheduled) {
+    bleGapScheduled=true;bleGapCommandAt=now+ITS_CLOSE_SETTLE_MS;
+    bleGapCommandPending=true;
+    return;
+  }
   if (bleGapCommandPending && (int32_t)(now - bleGapCommandAt) >= 0)
   {
     bleGapCommandPending = false;
@@ -1142,9 +1230,7 @@ bool giveCreditsToTacho(uint8_t count)
   Serial.println(count);
 
   diagLog(EV_CREDIT_TX,count);
-  const bool ok=diagCredits->writeValue(&count,1,true);
-  diagLog(EV_CREDIT_RESULT,count,ok?1:0);
-  return ok;
+  return submitGatt(tbgatt::CREDIT,diagCredits,&count,1,count);
 }
 
 
@@ -1205,30 +1291,7 @@ bool sendDiagPacket(
 
   const uint16_t reqCode=diagFrameCode(data,length,true);
   diagLog(EV_TX_BEGIN,reqCode);
-  bool ok =
-    diagFifo->writeValue(
-      framed,
-      framedLength,
-      true
-    );
-
-  if (ok)
-  {
-    tachoCredits--;
-
-    Serial.print(
-      "Remaining tacho credits: "
-    );
-
-    Serial.println(tachoCredits);
-  }
-  else
-  {
-    Serial.println("FIFO WRITE FAILED");
-  }
-  diagLog(EV_TX_RESULT,reqCode,ok?1:0);
-
-  return ok;
+  return submitGatt(tbgatt::FIFO,diagFifo,framed,(uint16_t)framedLength,reqCode);
 }
 
 
@@ -1271,7 +1334,6 @@ bool sendOdometerRequest()
   if (!sendDiagPacket(msg, sizeof(msg)))
     return false;
 
-  traceF912TxOk++;
   state = ST_WAIT_ODOMETER;
 
   requestStartMs = millis();
@@ -1316,7 +1378,6 @@ bool sendDailyDriveRequest()
   }
   state = ST_WAIT_DAILY;
   requestStartMs = millis();
-  dailyDriveTxCount++;
   Serial.printf("F99A daily-driving-time request %lu\\n",
                 (unsigned long)dailyDriveTxCount);
   return true;
@@ -1375,7 +1436,6 @@ bool sendSpeedRequest()
 
   state = ST_WAIT_SPEED;
   requestStartMs = millis();
-  traceF902TxOk++;
   Serial.printf("F902 request %lu sent\\n",
                 (unsigned long)traceF902TxOk);
   return true;
@@ -1431,7 +1491,6 @@ bool sendStartCommunication()
   if (!sendDiagPacket(msg, sizeof(msg)))
     return false;
 
-  traceStartTxOk++;
   state = ST_WAIT_STARTCOMM;
 
   requestStartMs = millis();
@@ -1476,9 +1535,9 @@ void fifoCallback(NimBLERemoteCharacteristic* chr,
 void creditCallback(NimBLERemoteCharacteristic* chr,
                     uint8_t* data, size_t length, bool isNotify)
 {
-  if (!data || !length) return;
   portENTER_CRITICAL(&creditMux);
   traceCreditCb++;
+  if(!data||length!=1||isNotify) {creditMalformed=true;portEXIT_CRITICAL(&creditMux);return;}
   if (data[0] == 0xFF)
     creditRejected = true;
   else if (creditReceivedPending > (2147483647UL - (uint32_t)data[0]))
@@ -2482,7 +2541,7 @@ void processRx()
 void processCredits()
 {
   uint32_t count=0;
-  bool rejected=false, overflow=false;
+  bool rejected=false, overflow=false, malformed=false;
   portENTER_CRITICAL(&creditMux);
   count = creditReceivedPending;
   creditReceivedPending = 0;
@@ -2490,6 +2549,7 @@ void processCredits()
   creditRejected = false;
   overflow = creditCounterOverflow;
   creditCounterOverflow = false;
+  malformed=creditMalformed;creditMalformed=false;
   portEXIT_CRITICAL(&creditMux);
   if (rejected)
   {
@@ -2500,6 +2560,7 @@ void processCredits()
     return;
   }
   if (diagnosticsPaused) return;
+  if(malformed){stopDiagnosticPolling("CREDIT FORMAT");return;}
 
   // Never cap the additive balance at 255: only the individual credit
   // characteristic value is one byte. Stop on genuine int32 overflow.
@@ -2512,7 +2573,12 @@ void processCredits()
   if (count)
   {
     tachoCredits += (int32_t)count;
+    diagCreditGranted+=count;
     diagLog(EV_CREDIT_RX,(uint16_t)(count>65535?65535:count));
+    Serial.printf("CREDIT ledger granted=%lu used=%lu balance=%d\n",
+       (unsigned long)diagCreditGranted,(unsigned long)diagCreditUsed,tachoCredits);
+    // Experimental diagnostic stop, not a protocol limit. Never fabricate/clip credits.
+    if(!tbgatt::creditWithinBudget(tachoCredits)){stopDiagnosticPolling("CREDIT >4096 TEST");return;}
     Serial.printf("RX credits +%lu total=%d\\n",
                   (unsigned long)count, tachoCredits);
     if (transportConfigured && tachoCredits > 0 && !firstReadSent)
@@ -2596,7 +2662,10 @@ bool startEverything()
   creditReceivedPending = 0;
   creditCounterOverflow = false;
   creditRejected = false;
+  creditMalformed=false;
   portEXIT_CRITICAL(&creditMux);
+  diagCreditGranted=diagCreditUsed=0;
+  gattTransportFailed=false;bleCloseWriteStarted=false;
   disconnected = false;
   expectedDisconnect = false;
   diagnosticsPaused = false;
@@ -2762,6 +2831,7 @@ bool startEverything()
 
 void restartConnection()
 {
+  if(gattBusy()||gattTransportFailed){showMessage("GATT STOP","Retry zablokowane","CONF=LOG","Nie resetuj tacho");return;}
   Serial.println("=== MANUAL RESTART CONNECTION ===");
 
   if (f902GraceUntilMs != 0)
@@ -2934,7 +3004,7 @@ void setup()
   // No Wi-Fi or new diagnostic identifiers are initialized in normal mode.
   showMessage(
     "TrackBox G2",
-    "REC 27.12",
+    "REC 27.13",
     "F90B/F99A/F997",
     "BLE TEST"
   );
@@ -3029,6 +3099,7 @@ void consumeGapDisconnect()
 {
   if (!disconnected) return;
   disconnected = false;
+  abandonGattOnGap();
   diagLog(EV_GAP_EVENT,(uint16_t)bleLastGapReason,(uint16_t)itsCloseResult);
   const bool hadClose = bleClosePending || bleCloseUnconfirmed;
   bleClosePending = false;
@@ -3043,8 +3114,8 @@ void consumeGapDisconnect()
   transportConfigured = false;
   state = ST_ERROR;
   expectedDisconnect = false;
-  const bool itsSafe = !itsOpenAttempted || itsCloseResult == ITS_CLOSE_ATT_OK ||
-                       itsCloseResult == ITS_CLOSE_PEER;
+  const bool itsSafe = !gattTransportFailed && (!itsOpenAttempted || itsCloseResult == ITS_CLOSE_ATT_OK ||
+                       itsCloseResult == ITS_CLOSE_PEER);
   // Local GAP event must NOT unlock failed or unknown ITS close.
   if (!itsSafe || (!hadClose && itsOpenAttempted))
   {
@@ -3052,7 +3123,7 @@ void consumeGapDisconnect()
     if(!diagRtc.reason[0])diagReason("NIEOCZEKIWANY GAP");
     diagLog(EV_FAULT);diagFinish(false);
     Serial.printf("BLE GAP reason=%d, ITS close unknown: retry LOCKED\n", (int)bleLastGapReason);
-    showMessage("BLE STOP", "ITS zamkn. niepewne", "Retry ZABLOKOWANY", "Nie resetuj tacho");
+    showMessage("BLE STOP", "GAP OK / ITS FAIL", "Retry ZABLOKOWANY", "CONF=LOG");
     return;
   }
   bleCloseUnconfirmed = false;
@@ -3065,7 +3136,14 @@ void consumeGapDisconnect()
 
 void loop()
 {
+  serviceGattWrite();
   consumeGapDisconnect();
+  if(gattBusy()) {
+    // Keep the loop responsive, never issue any second write or run DID timeout
+    // while the first ATT write is outstanding. CONF is read-only once paused.
+    if(diagnosticsPaused && pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs))diagShowLog();
+    delay(2);return;
+  }
   // ========================================================
   // BLE EVENTS
   // ========================================================
@@ -3074,7 +3152,9 @@ void loop()
     stopDiagnosticPolling("RX QUEUE FULL");
   processCredits();
   processRx();
+  if(gattBusy())return;
   processCreditReturn();
+  if(gattBusy())return;
   consumeGapDisconnect();
   diagRecorderService();
   if(diagRunActive&&!diagStorageOk&&!diagnosticsPaused)stopDiagnosticPolling("REC NVS FAIL");
@@ -3093,29 +3173,18 @@ void loop()
     sendRestProbeRequest(true); // validates a fresh standstill once more
   }
 
-  // No second F902 while the original reply is ambiguous. One F912 probe
-  // is allowed after grace only with a transport credit.
+  if(gattBusy())return;
+  // No proof-of-life request after an ambiguous F902. Stop, then close once.
   if (!diagnosticsPaused && f902GraceUntilMs != 0 &&
       (int32_t)(millis() - f902GraceUntilMs) >= 0 && state == ST_WAIT_SPEED)
   {
     f902GraceUntilMs = 0;
-    speedPollingEnabled = false;
-    speedValid = false;
-    overspeedActive = false;
-    if (speedRetryAttempts < 2) speedRetryAttempts++;
-    if (client == nullptr || !client->isConnected() || tachoCredits <= 0)
-      stopDiagnosticPolling("F902 / NO CREDIT");
-    else
-    {
-      state = ST_ODOMETER_OK;
-      f902HealthProbePending = true;
-      periodicOdoInFlight = true;
-      manualOdoPending = false;
-      if (!sendOdometerRequest()) stopDiagnosticPolling("F912 PROBE TX");
-    }
+    stopDiagnosticPolling("F902 NO REPLY");
   }
+  if(gattBusy())return;
   serviceControlledBleClose();
 
+  if(gattBusy())return;
   // Restore normal dashboard after the F997 diagnostic display expires.
   if (restProbeDisplayUntilMs != 0 &&
       (int32_t)(millis() - restProbeDisplayUntilMs) >= 0)
@@ -3145,6 +3214,7 @@ void loop()
 
 
   // ========================================================
+  if(gattBusy())return;
   // RETRY F912 PO START COMMUNICATION
   // ========================================================
 
@@ -3157,6 +3227,7 @@ void loop()
   }
 
 
+  if(gattBusy())return;
   // Poll F902 only after successful F912. Never overlap queries.
   if (manualOdoPending && !diagnosticsPaused &&
       state == ST_ODOMETER_OK &&
@@ -3167,6 +3238,7 @@ void loop()
     firstReadSent = true;
     if (!sendOdometerRequest()) stopDiagnosticPolling("MANUAL F912 TX");
   }
+  if(gattBusy())return;
   // One bounded speed retry only after a positive F912.
   // Clock requests are optional and run between F912 and F902 polling.
   // A failure affects only the clock; never the established data session.
@@ -3179,6 +3251,7 @@ void loop()
     if (!sendTimeRequest()) stopDiagnosticPolling("F90B TX FAIL");
   }
 
+  if(gattBusy())return;
   if (state == ST_WAIT_TIME &&
       (uint32_t)(millis() - requestStartMs) > TIME_TIMEOUT_MS + F902_PASSIVE_GRACE_MS)
   {
@@ -3207,6 +3280,7 @@ void loop()
     sendRestProbeRequest(false);
   }
 
+  if(gattBusy())return;
   // Service a due odometer request ahead of the next speed query.
   // One diagnostic request in flight at any time.
   if (hasOdometer && !manualOdoPending && !diagnosticsPaused &&
@@ -3222,6 +3296,7 @@ void loop()
     }
   }
 
+  if(gattBusy())return;
   // Read optional F99A only when we have a fresh nonzero speed.
   // Place between existing F912 refresh and F902; no two queries overlap.
   // On standstill (raw speed 0), never request daily-driving time.
@@ -3234,6 +3309,7 @@ void loop()
     sendDailyDriveRequest();
   }
 
+  if(gattBusy())return;
   if (!diagnosticsPaused && state == ST_WAIT_DAILY &&
       (uint32_t)(millis() - requestStartMs) > DAILY_DRIVE_TIMEOUT_MS)
   {
@@ -3248,6 +3324,7 @@ void loop()
   {
     sendSpeedRequest();
   }
+  if(gattBusy())return;
   if (!diagnosticsPaused && state == ST_WAIT_SPEED && f902GraceUntilMs == 0 &&
       (uint32_t)(millis() - requestStartMs) > SPEED_TIMEOUT_MS)
   {
@@ -3296,6 +3373,7 @@ void loop()
   }
 
   // ========================================================
+  if(gattBusy())return;
   // TIMEOUT START COMM
   // ========================================================
 
@@ -3397,6 +3475,7 @@ void loop()
 
 
   // ========================================================
+  if(gattBusy())return;
   // BACK - PELNE PONOWNE POLACZENIE
   // ========================================================
 
