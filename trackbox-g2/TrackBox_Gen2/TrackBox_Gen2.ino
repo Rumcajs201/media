@@ -235,6 +235,8 @@ bool bleGapCommandPending = false;
 bool bleCloseWriteStarted = false;
 bool bleGapScheduled = false;
 bool gattTransportFailed = false;
+bool gattAwaitStackGap=false;
+uint32_t gattStackGapAt=0;
 uint32_t bleGapCommandAt = 0;
 uint32_t nextManualAttemptAt = 0;
 uint8_t failedConnectAttempts = 0;
@@ -500,6 +502,11 @@ static void serviceGattWrite() {
     Serial.printf("GATT result kind=%u code=%04X rc=%d time=%lu ms late=%d\n",
       (unsigned)out.kind,out.code,out.status,(unsigned long)out.elapsed,out.late);
     if(!ok||out.late) {
+      // NimBLE 2.5.1 calls the write timeout callback and then itself invokes
+      // ble_gap_terminate. Do not race that termination with our own command.
+      if(out.status==BLE_HS_ETIMEOUT || out.status==BLE_HS_ENOTCONN) {
+        gattAwaitStackGap=true;gattStackGapAt=millis();
+      }
       markGattFault(out.kind==tbgatt::FIFO?"FIFO GATT FAIL":out.kind==tbgatt::CREDIT?"CREDIT GATT FAIL":"CLOSE GATT FAIL");
       return;
     }
@@ -818,6 +825,14 @@ void serviceControlledBleClose()
 {
   if (!bleClosePending || bleGapDisconnectSeen || gattBusy()) return;
   uint32_t now = millis();
+  if(gattAwaitStackGap) {
+    if((uint32_t)(now-gattStackGapAt)>=BLE_CLOSE_CONFIRM_TIMEOUT_MS) {
+      bleClosePending=false;bleCloseUnconfirmed=true;
+      diagLog(EV_TIMEOUT,0xA016);diagFinish(false);
+      showMessage("GATT STOP","Brak GAP ze stosu","CONF=LOG","Retry zablokowany");
+    }
+    return; // stack already terminating, or no connection; do not send FF or GAP command
+  }
   if(!bleCloseWriteStarted) {
     bleCloseWriteStarted=true;
     closeItsSession();
@@ -2665,7 +2680,7 @@ bool startEverything()
   creditMalformed=false;
   portEXIT_CRITICAL(&creditMux);
   diagCreditGranted=diagCreditUsed=0;
-  gattTransportFailed=false;bleCloseWriteStarted=false;
+  gattTransportFailed=false;gattAwaitStackGap=false;bleCloseWriteStarted=false;
   disconnected = false;
   expectedDisconnect = false;
   diagnosticsPaused = false;
