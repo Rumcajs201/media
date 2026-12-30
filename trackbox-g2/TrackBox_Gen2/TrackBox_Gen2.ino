@@ -11,11 +11,12 @@
 #include <esp_attr.h>
 #include "TrackBoxFlightRecorder.h"
 #include "TrackBoxGattGuard.h"
+#include "TrackBoxOdoOnly.h"
 #include "host/ble_gatt.h"
 
 // Parsed by GitHub Actions only; intentionally not used at runtime.
 static const char* TB_FW_VERSION =
-  "2026.12.29.27.13-GATT-ASYNC-TEST";
+  "2026.12.30.27.14-F912-ONLY-15MIN-TEST";
 
 // ============================================================
 // TrackBox Gen2 - Stoneridge SE5000 diagnostic tester
@@ -213,7 +214,8 @@ static const uint32_t SPEED_STALE_MS = 6000;
 
 // Automatic F912 refresh: 2-second cadence without interrupting F902.
 // On periodic failure retry later; never send StartCommunication as fallback.
-static const uint32_t ODO_POLL_MS = 15000;
+static tbodo::Schedule odoSchedule;
+static uint32_t odoLastShownSec = UINT32_MAX;
 static const uint32_t ODO_RETRY_MS = 6000;
 static const uint32_t ODO_PERIODIC_TIMEOUT_MS = 3500;
 uint32_t nextOdoRequestAt = 0;
@@ -264,7 +266,7 @@ uint32_t speedReplies = 0;
 // If unsupported, refused or timed out, disable F99A for this BLE session.
 static const uint32_t DAILY_DRIVE_POLL_MS = 300000UL;
 static const uint32_t DAILY_DRIVE_TIMEOUT_MS = 3500UL;
-bool dailyDriveEnabled = true;
+bool dailyDriveEnabled = false;
 bool dailyDriveValid = false;
 uint16_t dailyDriveMinutes = 0;
 uint32_t nextDailyDriveAtMs = 0;
@@ -528,49 +530,32 @@ static void abandonGattOnGap() {
 
 void showDiagReady()
 {
-  drawHeader("TrackBox G2 DIAG");
-
-  oled.setCursor(0, 26);
-  oled.print("DIAG READY");
-
-  oled.setCursor(0, 39);
-  oled.print("Credit Tacho: ");
-  oled.print(tachoCredits);
-
-  oled.setCursor(0, 52);
-  oled.print("F912: gotowy");
-
-  oled.setCursor(0, 63);
-  oled.print("CONFIRM=odczyt");
-
-  oled.sendBuffer();
+  showMessage("F912 15 MIN", "BLE / ITS OK", "Pierwszy odczyt...");
 }
 
-
-void showOdometer()
+void showOdometerOnly()
 {
-  drawHeader("TrackBox G2 ODO");
-
-  oled.setCursor(0, 25);
-  oled.print("F912 OK");
-
+  if (diagnosticsPaused) return;
+  const uint32_t left = odoSchedule.secondsLeft(millis());
+  drawHeader("F912 15 MIN");
+  oled.setCursor(0,25);
+  oled.print(odoSchedule.waiting() ? "ODCZYT F912..." : "BLE / F912 OK");
   oled.setFont(u8g2_font_7x14B_tf);
-
-  oled.setCursor(0, 45);
-
-  // przebieg z trzema miejscami
-  oled.print(odometerKm, 1);
-
+  oled.setCursor(0,43);
+  if (hasOdometer) { oled.print(odometerKm,1); oled.print(" km"); }
+  else oled.print("--- km");
   oled.setFont(u8g2_font_6x10_tf);
-
-  oled.setCursor(0, 58);
-  oled.print("km");
-
-  oled.setCursor(30, 58);
-  oled.print("Crd:");
-  oled.print(tachoCredits);
-
+  oled.setCursor(0,60);
+  if (odoSchedule.waiting()) oled.print("Czekam na licznik");
+  else if (left == 0 && tachoCredits <= 0) oled.print("Czekam na credit");
+  else {
+    char buf[24];
+    snprintf(buf,sizeof(buf),"Nastepny: %02lu:%02lu",
+             (unsigned long)(left/60), (unsigned long)(left%60));
+    oled.print(buf);
+  }
   oled.sendBuffer();
+  odoLastShownSec=left;
 }
 
 // ============================================================
@@ -797,6 +782,7 @@ void closeItsSession()
 
 void beginControlledBleClose(const char* reason)
 {
+  odoSchedule.stop();
   if (bleClosePending || bleCloseUnconfirmed) return;
   diagReason(reason);
   diagLog(EV_CLOSE_BEGIN);
@@ -883,6 +869,7 @@ void showF902Trace()
 
 void stopDiagnosticPolling(const char* reason)
 {
+  odoSchedule.stop();
   if (diagnosticsPaused) return;
   diagReason(reason);
   diagLog(EV_FAULT);
@@ -1051,32 +1038,12 @@ void dailyDriveReply(uint8_t hi, uint8_t lo)
 
 void onOdometerReadOk()
 {
-  // Preserve the F902 polling state and cadence on subsequent F912 reads.
-  const bool firstOdo = !hasOdometer;
-  if (f902HealthProbePending)
-  {
-    f902HealthProbePending = false;
-    speedPollingEnabled = speedRetryAttempts == 1;
-    nextSpeedRequestAt = millis() + SPEED_RETRY_MS;
-    Serial.printf("F912 health probe OK; F902 retry=%d failures=%lu\n",
-                  (int)speedPollingEnabled, (unsigned long)speedRetryAttempts);
-  }
+  if (!odoSchedule.accept(millis())) return;
   hasOdometer = true;
   periodicOdoInFlight = false;
-  nextOdoRequestAt = millis() + ODO_POLL_MS;
-
-  if (firstOdo)
-  {
-    speedPollingEnabled = true;
-    speedLastNrc = 0;
-    speedTimedOut = false;
-    speedPayloadInvalid = false;
-    speedStaleDrawn = false;
-    nextSpeedRequestAt = millis() + SPEED_POLL_MS;
-    nextTimeSyncAtMs = millis() + 5000UL;
-  }
-
-  showSpeedAndOdometer();
+  state = ST_ODOMETER_OK;
+  Serial.printf("F912 OK: %.3f km; next in 900 s\n",odometerKm);
+  showOdometerOnly();
 }
 
 void speedReadFailed(uint8_t nrc, bool timeout, bool invalid)
@@ -1286,12 +1253,12 @@ bool sendDiagPacket(
 
   // Smart Tachograph V2 ITS Transport Protocol, sec. 4.6.4:
   // First BLE packet: [totalPackets=1][packetNumber=1][diagnostic data].
-  // Our F912 and StartComm requests each fit one minimum-MTU packet.
+  // The single permitted F912 request fits one minimum-MTU packet.
   // Min ATT_MTU=23, ATT overhead=3 => 20 value bytes;
   // the 2 packet-info bytes leave up to 18 diagnostic bytes.
-  if (data == nullptr || length == 0 || length > 18)
+  if (!tbodo::allowedRequest(data,length) || !odoSchedule.waiting())
   {
-    Serial.println("TX ERROR: payload outside single-packet limit");
+    Serial.println("TX BLOCKED: only scheduled F912 is allowed");
     return false;
   }
 
@@ -1323,202 +1290,18 @@ bool sendDiagPacket(
 
 bool sendOdometerRequest()
 {
-  uint8_t msg[8];
-
-  msg[0] = 0x80;          // physical addressing
-  msg[1] = VU_ADDRESS;    // EE
-  msg[2] = TESTER_ADDRESS;// F0
-  msg[3] = 0x03;          // payload length
-  msg[4] = SID_READ_DATA; // 22
-  msg[5] = 0xF9;
-  msg[6] = 0x12;
-
-  msg[7] =
-    kwpChecksum(msg, 7);
-
-  Serial.println();
-  Serial.println(
-    "=== READ F912 / ODOMETER ==="
-  );
-
-  Serial.printf(
-    "Checksum: 0x%02X\n",
-    msg[7]
-  );
-
-  if (!sendDiagPacket(msg, sizeof(msg)))
-    return false;
-
+  // No other DID, StartCommunication, manual read, or automatic retry.
+  if (diagnosticsPaused || gattBusy() ||
+      (state!=ST_DIAG_READY && state!=ST_ODOMETER_OK) ||
+      !odoSchedule.begin(millis())) return false;
+  periodicOdoInFlight = hasOdometer;
+  firstReadSent = true;
+  if (!sendDiagPacket(tbodo::REQUEST,sizeof(tbodo::REQUEST))) return false;
   state = ST_WAIT_ODOMETER;
-
-  requestStartMs = millis();
-
-  // Never flash a temporary screen on automatic background F912 refresh.
-  if (!periodicOdoInFlight)
-  {
-    showMessage(
-      "TrackBox G2 ODO",
-      "Czytam F912...",
-      "czekaj"
-    );
-  }
-
+  requestStartMs = millis(); // serviceGattWrite restarts timer on ATT ACK.
+  showOdometerOnly();
   return true;
 }
-
-
-// ============================================================
-// F902 TVS: same proven single-packet KWP/ITS transport.
-// Frame: 80 EE F0 03 22 F9 02 CS, ITS prefix [01 01].
-// ============================================================
-// Optional F99A RDBI. Same proven KWP/ITS [01 01] outgoing framing.
-bool sendDailyDriveRequest()
-{
-  if (diagnosticsPaused || !dailyDriveEnabled || !hasOdometer ||
-      state != ST_ODOMETER_OK || tachoCredits <= 0 ||
-      !speedValid || speedRaw == 0 ||
-      (uint32_t)(millis() - speedLastOkMs) > SPEED_STALE_MS)
-    return false;
-
-  uint8_t msg[8] = {0x80, VU_ADDRESS, TESTER_ADDRESS,
-                    0x03, SID_READ_DATA, 0xF9, 0x9A, 0};
-  msg[7] = kwpChecksum(msg, 7);
-  // Set next eligibility BEFORE sending: at most 1 per 5 minutes.
-  nextDailyDriveAtMs = millis() + DAILY_DRIVE_POLL_MS;
-  if (!sendDiagPacket(msg, sizeof(msg)))
-  {
-    dailyDriveEnabled = false; // never retry optional traffic
-    Serial.println("F99A TX failed - disabling optional reads");
-    return false;
-  }
-  state = ST_WAIT_DAILY;
-  requestStartMs = millis();
-  Serial.printf("F99A daily-driving-time request %lu\\n",
-                (unsigned long)dailyDriveTxCount);
-  return true;
-}
-
-// Manual PUSH or a single delayed auto request per BLE session.
-// Always only when stopped and between existing F902/F912/F90B requests.
-bool sendRestProbeRequest(bool manual)
-{
-  if (diagnosticsPaused || !hasOdometer || state != ST_ODOMETER_OK ||
-      tachoCredits <= 0 || client == nullptr || !client->isConnected() ||
-      !speedValid || speedRaw != 0 ||
-      (uint32_t)(millis() - speedLastOkMs) > SPEED_STALE_MS)
-    return false;
-  uint8_t msg[8] = {0x80, VU_ADDRESS, TESTER_ADDRESS,
-                    0x03, SID_READ_DATA, 0xF9, 0x97, 0};
-  msg[7] = kwpChecksum(msg, 7);
-  restManualInFlight = manual;
-  // A successful manual test needn't be repeated automatically this session.
-  if (!manual || clockValid) restAutoAttempted = true;
-  if (!sendDiagPacket(msg, sizeof(msg)))
-  {
-    Serial.println("F997 one-shot TX failed; optional query, do not stop BLE");
-    finishRestProbe("F997 TX ERROR", "Nie wyslano",
-                    "START bez zmian", "", "");
-    return false;
-  }
-  state = ST_WAIT_REST;
-  requestStartMs = millis();
-  if (manual)
-  {
-    restProbeDisplayUntilMs = millis() + 15000UL;
-    showMessage("F997 REST TEST", "Czytam 1 raz...",
-                "Tylko na postoju", "START bez zmian", "");
-  }
-  Serial.printf("F997 one-shot (%s) last-rest-end\\n",
-                manual ? "PUSH" : "AUTO");
-  return true;
-}
-
-bool sendSpeedRequest()
-{
-  if (!hasOdometer || !speedPollingEnabled ||
-      state != ST_ODOMETER_OK || tachoCredits <= 0)
-    return false;
-
-  uint8_t msg[8] = {0x80, VU_ADDRESS, TESTER_ADDRESS,
-                    0x03, SID_READ_DATA, 0xF9, 0x02, 0};
-  msg[7] = kwpChecksum(msg, 7);
-  if (!sendDiagPacket(msg, sizeof(msg)))
-  {
-    Serial.println("F902 TX failed; polling paused");
-    stopDiagnosticPolling("F902 TX FAIL");
-    return false;
-  }
-
-  state = ST_WAIT_SPEED;
-  requestStartMs = millis();
-  Serial.printf("F902 request %lu sent\\n",
-                (unsigned long)traceF902TxOk);
-  return true;
-}
-
-// Separate F90B request. Never overlap F902/F912 requests.
-bool sendTimeRequest()
-{
-  if (!hasOdometer || state != ST_ODOMETER_OK || tachoCredits <= 0)
-    return false;
-
-  uint8_t msg[8] = {0x80, VU_ADDRESS, TESTER_ADDRESS,
-                    0x03, SID_READ_DATA, 0xF9, 0x0B, 0};
-  msg[7] = kwpChecksum(msg, 7);
-  if (!sendDiagPacket(msg, sizeof(msg)))
-  {
-    Serial.println("F90B TX failed; retry later");
-    nextTimeSyncAtMs = millis() + TIME_RETRY_MS;
-    return false;
-  }
-  state = ST_WAIT_TIME;
-  requestStartMs = millis();
-  Serial.println("F90B TimeDate request sent");
-  return true;
-}
-
-// ============================================================
-// START COMMUNICATION
-//
-// Tylko jako fallback, jezeli F912 nie odpowie bezposrednio.
-//
-// Oficjalny przyklad:
-// 81 EE F0 81 E0
-// ============================================================
-
-bool sendStartCommunication()
-{
-  uint8_t msg[5];
-
-  msg[0] = 0x81;
-  msg[1] = VU_ADDRESS;
-  msg[2] = TESTER_ADDRESS;
-  msg[3] = 0x81;
-
-  msg[4] =
-    kwpChecksum(msg, 4);
-
-  Serial.println();
-  Serial.println(
-    "=== START COMMUNICATION fallback ==="
-  );
-
-  if (!sendDiagPacket(msg, sizeof(msg)))
-    return false;
-
-  state = ST_WAIT_STARTCOMM;
-
-  requestStartMs = millis();
-
-  showMessage(
-    "TrackBox G2 DIAG",
-    "StartComm...",
-    "czekaj"
-  );
-
-  return true;
-}
-
 
 // ============================================================
 // BLE FIFO CALLBACK
@@ -2057,446 +1840,29 @@ bool setupDiagnosticTransport()
 // RX PARSER
 // ============================================================
 
-void handleKwpFrame(
-  const uint8_t* data,
-  size_t length
-)
+void handleKwpFrame(const uint8_t* data, size_t length)
 {
-  traceParseCount++;
-  // When transport close starts, incoming data may no longer affect state.
-  if (diagnosticsPaused) return;
-  Serial.println();
-
-  printHex(
-    "RX FIFO: ",
-    data,
-    length
-  );
-
-
-  // --------------------------------------------------------
-  // OPCJONALNIE RAW UDS:
-  // 62 F9 12 xx xx xx xx
-  // --------------------------------------------------------
-
-  if (length >= 7 &&
-      data[0] == 0x62 &&
-      data[1] == 0xF9 &&
-      data[2] == 0x12)
-  {
-    // Ignore unsolicited/late F912. During startup a late reply may
-    // still belong to the first F912 while StartComm is in flight.
-    if (state != ST_WAIT_ODOMETER &&
-        !(state == ST_WAIT_STARTCOMM && !hasOdometer))
-    {
-      Serial.println("Late RAW F912 ignored");
-      return;
-    }
-    memcpy(
-      lastOdoBytes,
-      &data[3],
-      4
-    );
-
-    odometerRaw =
-      ((uint32_t)data[3] << 24) |
-      ((uint32_t)data[4] << 16) |
-      ((uint32_t)data[5] << 8) |
-      ((uint32_t)data[6]);
-
-    odometerKm =
-      odometerRaw / 200.0;
-
-    state = ST_ODOMETER_OK;
-
-    onOdometerReadOk();
-
-    return;
+  ++traceParseCount;
+  if (diagnosticsPaused || state != ST_WAIT_ODOMETER ||
+      !odoSchedule.waiting()) return; // unsolicited/late replies never change mileage.
+  printHex("RX F912: ",data,length);
+  uint32_t raw=0;
+  switch(tbodo::parse(data,length,raw)) {
+    case tbodo::Reply::Valid:
+      odometerRaw=raw;
+      odometerKm=odometerRaw/200.0;
+      for (unsigned i=0;i<4;++i) lastOdoBytes[i]=uint8_t(raw>>(24-8*i));
+      onOdometerReadOk();
+      break;
+    case tbodo::Reply::Negative:
+      stopDiagnosticPolling("F912 NRC"); break;
+    case tbodo::Reply::Invalid:
+      ++traceBadChecksum;
+      stopDiagnosticPolling("F912 INVALID"); break;
+    case tbodo::Reply::Unexpected:
+      stopDiagnosticPolling("F912 OTHER DID"); break;
   }
-
-
-  // Optional RAW UDS positive: 62 F9 9A [daily minutes MSB LSB].
-  if (length >= 5 && data[0] == SID_READ_DATA_POS &&
-      data[1] == 0xF9 && data[2] == 0x9A)
-  {
-    dailyDriveReply(data[3], data[4]);
-    return;
-  }
-
-  // RAW UDS negative when optional F99A was requested.
-  if (state == ST_WAIT_DAILY && length >= 3 &&
-      data[0] == SID_NEGATIVE && data[1] == SID_READ_DATA)
-  {
-    dailyDriveUnavailable("F99A NRC");
-    return;
-  }
-
-  // RAW UDS positive: 62 F9 97 [8-byte end of last daily rest].
-  if (length >= 11 && data[0] == SID_READ_DATA_POS &&
-      data[1] == 0xF9 && data[2] == 0x97)
-  {
-    restProbeReply(data + 3);
-    return;
-  }
-  if (state == ST_WAIT_REST && length >= 3 &&
-      data[0] == SID_NEGATIVE && data[1] == SID_READ_DATA)
-  {
-    Serial.printf("F997 raw NRC %02X\\n", data[2]);
-    char msg[24];
-    snprintf(msg, sizeof(msg), "NRC 0x%02X", data[2]);
-    finishRestProbe("F997 ODRZUCONE", msg,
-                    "Tacho nie podalo", "START bez zmian", "");
-    return;
-  }
-
-  // RAW UDS positive: 62 F9 0B [8-byte TimeDate].
-  if (length >= 11 && data[0] == SID_READ_DATA_POS &&
-      data[1] == 0xF9 && data[2] == 0x0B)
-  {
-    handleTimeDateF90B(data + 3);
-    return;
-  }
-
-  // RAW UDS positive: 62 F9 02 HI LO
-  if (length >= 5 && data[0] == SID_READ_DATA_POS &&
-      data[1] == 0xF9 && data[2] == 0x02)
-  {
-    handleSpeedBytes(data[3], data[4]);
-    return;
-  }
-  if (length >= 3 && state == ST_WAIT_TIME &&
-      data[0] == SID_NEGATIVE && data[1] == SID_READ_DATA)
-  {
-    timeSyncFailed("negative response", true);
-    return;
-  }
-  // RAW UDS negative: 7F 22 NRC
-  if (length >= 3 && state == ST_WAIT_SPEED &&
-      data[0] == SID_NEGATIVE && data[1] == SID_READ_DATA)
-  {
-    speedReadFailed(data[2], false, false);
-    return;
-  }
-  // --------------------------------------------------------
-  // KWP FRAME
-  // --------------------------------------------------------
-
-  if (length < 6)
-  {
-    if (state == ST_WAIT_SPEED) traceF902Unexpected++;
-    Serial.println(
-      "RX too short"
-    );
-
-    return;
-  }
-
-
-  if (!checkKwpChecksum(data, length))
-  {
-    traceBadChecksum++;
-    if (length >= 10 && data[0] == 0x80 &&
-        data[4] == SID_READ_DATA_POS &&
-        data[5] == 0xF9 && data[6] == 0x02)
-      traceF902ChecksumBad++;
-    Serial.println(
-      "WARNING: checksum incorrect"
-    );
-
-    Serial.printf(
-      "Received CS=%02X, expected=%02X\n",
-      data[length - 1],
-      kwpChecksum(
-        data,
-        length - 1
-      )
-    );
-
-    // Logujemy dalej, ale nie liczymy przebiegu.
-    return;
-  }
-
-
-  Serial.println(
-    "Checksum OK"
-  );
-
-
-  // Standard frame:
-  // 80 TARGET SOURCE LEN SID ...
-
-  if (data[0] != 0x80)
-  {
-    if (state == ST_WAIT_SPEED) traceF902Unexpected++;
-    Serial.printf(
-      "Unknown FMT: %02X\n",
-      data[0]
-    );
-
-    return;
-  }
-
-
-  uint8_t sid = data[4];
-
-  // Optional positive F99A KWP: 80 tgt src 05 62 F9 9A HI LO CS.
-  // Checked KWP checksum and address format above, as for F902.
-  if (sid == SID_READ_DATA_POS && length >= 10 &&
-      data[5] == 0xF9 && data[6] == 0x9A)
-  {
-    dailyDriveReply(data[7], data[8]);
-    return;
-  }
-
-  // Positive F997 KWP: 80 tgt src 0B 62 F9 97 [8 bytes] CS.
-  if (sid == SID_READ_DATA_POS && length >= 16 &&
-      data[5] == 0xF9 && data[6] == 0x97)
-  {
-    restProbeReply(data + 7);
-    return;
-  }
-
-  // Positive F90B KWP: 80 tgt src 0B 62 F9 0B [8 bytes] CS.
-  if (sid == SID_READ_DATA_POS && length >= 16 &&
-      data[5] == 0xF9 && data[6] == 0x0B)
-  {
-    handleTimeDateF90B(data + 7);
-    return;
-  }
-
-  // Positive F902 KWP: 80 tgt src 05 62 F9 02 HI LO CS.
-  if (sid == SID_READ_DATA_POS && length >= 10 &&
-      data[5] == 0xF9 && data[6] == 0x02)
-  {
-    handleSpeedBytes(data[7], data[8]);
-    return;
-  }
-
-  // ========================================================
-  // POSITIVE F912
-  // ========================================================
-
-  if (sid == SID_READ_DATA_POS &&
-      length >= 12 &&
-      data[5] == 0xF9 &&
-      data[6] == 0x12)
-  {
-    if (state != ST_WAIT_ODOMETER &&
-        !(state == ST_WAIT_STARTCOMM && !hasOdometer))
-    {
-      Serial.println("Late KWP F912 ignored");
-      return;
-    }
-    memcpy(
-      lastOdoBytes,
-      &data[7],
-      4
-    );
-
-    Serial.printf(
-      "F912 raw data: %02X %02X %02X %02X\n",
-      data[7],
-      data[8],
-      data[9],
-      data[10]
-    );
-
-
-    // Specjalne wskazniki zaczynaja sie FB..FF
-    if (data[7] >= 0xFB)
-    {
-      Serial.printf(
-        "F912 special/error indicator: %02X\n",
-        data[7]
-      );
-
-      stopDiagnosticPolling("F912 INVALID");
-
-
-      return;
-    }
-
-
-    // Unsigned 32 bit, MSB first
-    odometerRaw =
-      ((uint32_t)data[7]  << 24) |
-      ((uint32_t)data[8]  << 16) |
-      ((uint32_t)data[9]  << 8)  |
-      ((uint32_t)data[10]);
-
-
-    // 5 m = 0.005 km = 1/200 km
-    odometerKm =
-      odometerRaw / 200.0;
-
-
-    // Dodatkowo liczymy odwrotny endian
-    // TYLKO do kontroli w Serial Monitorze.
-    uint32_t rawLE =
-      ((uint32_t)data[10] << 24) |
-      ((uint32_t)data[9]  << 16) |
-      ((uint32_t)data[8]  << 8)  |
-      ((uint32_t)data[7]);
-
-
-    double kmLE =
-      rawLE / 200.0;
-
-
-    Serial.println();
-    Serial.println(
-      "*** F912 SUCCESS ***"
-    );
-
-    Serial.printf(
-      "RAW BE: %lu\n",
-      (unsigned long)odometerRaw
-    );
-
-    Serial.printf(
-      "ODOMETER BE: %.3f km\n",
-      odometerKm
-    );
-
-    Serial.printf(
-      "ODOMETER LE check: %.3f km\n",
-      kmLE
-    );
-
-
-    state = ST_ODOMETER_OK;
-
-    onOdometerReadOk();
-
-    return;
-  }
-
-
-  // ========================================================
-  // START COMMUNICATION POSITIVE
-  // ========================================================
-
-  if (sid == 0xC1)
-  {
-    if (state != ST_WAIT_STARTCOMM)
-    {
-      Serial.println("Unsolicited StartComm ignored");
-      return;
-    }
-    Serial.println(
-      "StartCommunication POSITIVE"
-    );
-
-
-    retryOdometerPending = true;
-
-    retryOdometerAt =
-      millis() + 150;
-
-
-    state = ST_DIAG_READY;
-
-    showMessage(
-      "TrackBox G2 DIAG",
-      "StartComm OK",
-      "F912 ponownie..."
-    );
-
-    return;
-  }
-
-
-  // ========================================================
-  // NEGATIVE RESPONSE
-  // ========================================================
-
-  if (sid == SID_NEGATIVE &&
-      length >= 8)
-  {
-    uint8_t rejectedService =
-      data[5];
-
-    uint8_t nrc =
-      data[6];
-
-
-    Serial.printf(
-      "NEGATIVE RESPONSE service=%02X NRC=%02X\n",
-      rejectedService,
-      nrc
-    );
-
-
-    // F99A is optional and requires driver consent. A refusal must not
-    // interrupt the tachograph speed/odometer session.
-    if (state == ST_WAIT_DAILY)
-    {
-      dailyDriveUnavailable("F99A refused / consent");
-      return;
-    }
-
-    // The manual F997 experiment never stops the normal data session.
-    if (state == ST_WAIT_REST)
-    {
-      char msg[24];
-      snprintf(msg, sizeof(msg), "NRC 0x%02X", nrc);
-      finishRestProbe("F997 ODRZUCONE", msg,
-                      "Tacho nie podalo", "START bez zmian", "");
-      return;
-    }
-
-    // F90B is optional; if unsupported, do not disturb F902 or F912.
-    if (state == ST_WAIT_TIME)
-    {
-      timeSyncFailed("tachograph refused F90B", true);
-      return;
-    }
-
-    // First confirmed error in regular background F912 stops ALL polls.
-    if (state == ST_WAIT_ODOMETER && periodicOdoInFlight)
-    {
-      stopDiagnosticPolling("F912 NRC");
-      return;
-    }
-
-    // F902 NRC must not invoke F912 StartComm recovery.
-    if (state == ST_WAIT_SPEED)
-    {
-      speedReadFailed(nrc, false, false);
-      return;
-    }
-
-    // Jezeli pierwsze F912 dostanie
-    // ConditionsNotCorrect 0x22,
-    // sprobojemy StartCommunication.
-    if (rejectedService == 0x22 &&
-        nrc == 0x22 &&
-        !fallbackStartCommUsed)
-    {
-      fallbackStartCommUsed = true;
-
-      sendStartCommunication();
-
-      return;
-    }
-
-
-    char reason[24];
-    snprintf(reason, sizeof(reason), "NRC %02X/%02X",
-             rejectedService, nrc);
-    stopDiagnosticPolling(reason);
-
-    return;
-  }
-
-
-  if (state == ST_WAIT_SPEED) traceF902Unexpected++;
-  Serial.printf(
-    "Other response SID=0x%02X\n",
-    sid
-  );
 }
-
 
 // ============================================================
 // PROCESS RX
@@ -2596,7 +1962,7 @@ void processCredits()
     if(!tbgatt::creditWithinBudget(tachoCredits)){stopDiagnosticPolling("CREDIT >4096 TEST");return;}
     Serial.printf("RX credits +%lu total=%d\\n",
                   (unsigned long)count, tachoCredits);
-    if (transportConfigured && tachoCredits > 0 && !firstReadSent)
+    if (transportConfigured && tachoCredits > 0 && !firstReadSent && state!=ST_DIAG_READY)
     {
       state = ST_DIAG_READY;
       diagReadyMs = millis();
@@ -2665,6 +2031,8 @@ bool pressed(
 
 bool startEverything()
 {
+  odoSchedule.reset();
+  odoLastShownSec=UINT32_MAX;
   // Jedna proba polaczenia = jeden zestaw licznikow.
   portENTER_CRITICAL(&rxMux);
   traceFifoCb = 0;
@@ -2726,7 +2094,7 @@ bool startEverything()
   speedLastOkMs = 0;
   nextSpeedRequestAt = 0;
   speedReplies = 0;
-  dailyDriveEnabled = true;
+  dailyDriveEnabled = false;
   dailyDriveValid = false;
   dailyDriveMinutes = 0;
   nextDailyDriveAtMs = 0;
@@ -3019,8 +2387,8 @@ void setup()
   // No Wi-Fi or new diagnostic identifiers are initialized in normal mode.
   showMessage(
     "TrackBox G2",
-    "REC 27.13",
-    "F90B/F99A/F997",
+    "REC 27.14",
+    "F912 CO 15 MIN",
     "BLE TEST"
   );
   delay(1200);
@@ -3113,6 +2481,7 @@ void setup()
 void consumeGapDisconnect()
 {
   if (!disconnected) return;
+  odoSchedule.stop();
   disconnected = false;
   abandonGattOnGap();
   diagLog(EV_GAP_EVENT,(uint16_t)bleLastGapReason,(uint16_t)itsCloseResult);
@@ -3153,18 +2522,13 @@ void loop()
 {
   serviceGattWrite();
   consumeGapDisconnect();
-  if(gattBusy()) {
-    // Keep the loop responsive, never issue any second write or run DID timeout
-    // while the first ATT write is outstanding. CONF is read-only once paused.
-    if(diagnosticsPaused && pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs))diagShowLog();
-    delay(2);return;
-  }
-  // ========================================================
-  // BLE EVENTS
-  // ========================================================
 
-  if (rxQueueOverflow && !diagnosticsPaused)
-    stopDiagnosticPolling("RX QUEUE FULL");
+  // No second GATT write or response timeout until ATT completes.
+  if(gattBusy()) {
+    if(diagnosticsPaused && pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs))diagShowLog();
+    delay(2); return;
+  }
+  if(rxQueueOverflow && !diagnosticsPaused)stopDiagnosticPolling("RX QUEUE FULL");
   processCredits();
   processRx();
   if(gattBusy())return;
@@ -3172,336 +2536,51 @@ void loop()
   if(gattBusy())return;
   consumeGapDisconnect();
   diagRecorderService();
-  if(diagRunActive&&!diagStorageOk&&!diagnosticsPaused)stopDiagnosticPolling("REC NVS FAIL");
-  // No fabricated credits. A stalled transport is closed after a bounded wait.
-  if (!diagnosticsPaused && transportConfigured && tachoCredits <= 0)
-  {
-    if (!creditWaitActive) { creditWaitActive = true; creditWaitStartedMs = millis(); }
-    else if (millis() - creditWaitStartedMs >= 10000UL) stopDiagnosticPolling("CREDIT STALL");
-  }
-  else creditWaitActive = false;
+  if(diagRunActive && !diagStorageOk && !diagnosticsPaused)
+    stopDiagnosticPolling("REC NVS FAIL");
 
-  // Run a queued manual F997 test only between other diagnostic requests.
-  if (restProbePending && !diagnosticsPaused && state == ST_ODOMETER_OK)
-  {
-    restProbePending = false;
-    sendRestProbeRequest(true); // validates a fresh standstill once more
-  }
+  const uint32_t now=millis();
+  // A zero-credit balance in the 15-minute idle period is not a fault.
+  // Only wait for credits when an actual scheduled read is due.
+  if(!diagnosticsPaused && transportConfigured && odoSchedule.due(now) && tachoCredits<=0) {
+    if(!creditWaitActive) {creditWaitActive=true; creditWaitStartedMs=now;}
+    else if(uint32_t(now-creditWaitStartedMs)>=tbodo::CREDIT_TIMEOUT_MS)
+      stopDiagnosticPolling("F912 CREDIT STALL");
+  } else creditWaitActive=false;
 
-  if(gattBusy())return;
-  // No proof-of-life request after an ambiguous F902. Stop, then close once.
-  if (!diagnosticsPaused && f902GraceUntilMs != 0 &&
-      (int32_t)(millis() - f902GraceUntilMs) >= 0 && state == ST_WAIT_SPEED)
-  {
-    f902GraceUntilMs = 0;
-    stopDiagnosticPolling("F902 NO REPLY");
+  if(!diagnosticsPaused && state==ST_WAIT_ODOMETER &&
+      uint32_t(now-requestStartMs)>=tbodo::RESPONSE_TIMEOUT_MS) {
+    diagLog(EV_TIMEOUT,0xF912);
+    stopDiagnosticPolling("F912 TIMEOUT");
   }
-  if(gattBusy())return;
   serviceControlledBleClose();
-
   if(gattBusy())return;
-  // Restore normal dashboard after the F997 diagnostic display expires.
-  if (restProbeDisplayUntilMs != 0 &&
-      (int32_t)(millis() - restProbeDisplayUntilMs) >= 0)
-  {
-    restProbeDisplayUntilMs = 0;
-    if (hasOdometer && !diagnosticsPaused) showSpeedAndOdometer();
-  }
 
-  // Update the overspeed clock every second even between F902 responses.
-  if (overspeedActive)
-    showOverspeedSeconds();
+  // Buttons never request an extra reading. BACK is the existing
+  // manual connection/controlled close path. CONF only shows stopped logs.
+  if(pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs) && diagnosticsPaused)diagShowLog();
+  if(pressed(PIN_BACK,lastBack,backChangeMs)) {restartConnection(); return;}
 
-
-  // ========================================================
-  // AUTOMATYCZNY PIERWSZY F912
-  // ========================================================
-
-  if (state == ST_DIAG_READY &&
-      !diagnosticsPaused && !firstReadSent &&
-      tachoCredits > 0 &&
-      millis() - diagReadyMs > 700)
-  {
-    firstReadSent = true;
-
-    if (!sendOdometerRequest()) stopDiagnosticPolling("FIRST F912 TX");
-  }
-
-
-  // ========================================================
-  if(gattBusy())return;
-  // RETRY F912 PO START COMMUNICATION
-  // ========================================================
-
-  if (retryOdometerPending && !diagnosticsPaused &&
-      millis() >= retryOdometerAt)
-  {
-    retryOdometerPending = false;
-
-    if (!sendOdometerRequest()) stopDiagnosticPolling("RETRY F912 TX");
-  }
-
-
-  if(gattBusy())return;
-  // Poll F902 only after successful F912. Never overlap queries.
-  if (manualOdoPending && !diagnosticsPaused &&
-      state == ST_ODOMETER_OK &&
-      client != nullptr && client->isConnected() && tachoCredits > 0)
-  {
-    manualOdoPending = false;
-    fallbackStartCommUsed = false;
-    firstReadSent = true;
-    if (!sendOdometerRequest()) stopDiagnosticPolling("MANUAL F912 TX");
+  if(!diagnosticsPaused && transportConfigured &&
+      tachoCredits>0 && odoSchedule.due(now) &&
+      (state==ST_ODOMETER_OK ||
+       (state==ST_DIAG_READY && uint32_t(now-diagReadyMs)>700UL))) {
+    if(!sendOdometerRequest())stopDiagnosticPolling("F912 TX FAIL");
   }
   if(gattBusy())return;
-  // One bounded speed retry only after a positive F912.
-  // Clock requests are optional and run between F912 and F902 polling.
-  // A failure affects only the clock; never the established data session.
-  if (hasOdometer && !diagnosticsPaused &&
-      state == ST_ODOMETER_OK &&
-      nextTimeSyncAtMs != 0 &&
-      !manualOdoPending && tachoCredits > 0 &&
-      (int32_t)(millis() - nextTimeSyncAtMs) >= 0)
-  {
-    if (!sendTimeRequest()) stopDiagnosticPolling("F90B TX FAIL");
-  }
 
-  if(gattBusy())return;
-  if (state == ST_WAIT_TIME &&
-      (uint32_t)(millis() - requestStartMs) > TIME_TIMEOUT_MS + F902_PASSIVE_GRACE_MS)
-  {
-    diagLog(EV_TIMEOUT,0xF90B);
-    timeSyncFailed("F90B timeout; keep data session");
-  }
+  if(!diagnosticsPaused && state==ST_ODOMETER_OK &&
+      odoSchedule.secondsLeft(now)!=odoLastShownSec)showOdometerOnly();
 
-  // Update the clock only when local HH:MM changes; speed redraws may
-  // still refresh the shared OLED buffer every speed sample.
-  if (!overspeedActive && hasOdometer && !diagnosticsPaused &&
-      refreshClockText())
-    showSpeedAndOdometer();
-
-  // After 20s on a secured BLE diagnostics session: only ONE silent
-  // automatic F997 attempt, and only when fresh F902 reports standstill.
-  // This does not run during BLE pairing or when driving. Any refusal or
-  // timeout is optional and never disconnects the session.
-  if (!restAutoAttempted && clockValid && !diagnosticsPaused &&
-      (uint32_t)(millis() - diagReadyMs) >= REST_AUTO_SETTLE_MS &&
-      hasOdometer && !manualOdoPending && !restProbePending &&
-      state == ST_ODOMETER_OK && tachoCredits > 0 &&
-      client != nullptr && client->isConnected() &&
-      speedValid && speedRaw == 0 &&
-      (uint32_t)(millis() - speedLastOkMs) <= SPEED_STALE_MS)
-  {
-    sendRestProbeRequest(false);
-  }
-
-  if(gattBusy())return;
-  // Service a due odometer request ahead of the next speed query.
-  // One diagnostic request in flight at any time.
-  if (hasOdometer && !manualOdoPending && !diagnosticsPaused &&
-      state == ST_ODOMETER_OK &&
-      client != nullptr && client->isConnected() &&
-      tachoCredits > 0 &&
-      (int32_t)(millis() - nextOdoRequestAt) >= 0)
-  {
-    periodicOdoInFlight = true;
-    if (!sendOdometerRequest())
-    {
-      stopDiagnosticPolling("F912 TX FAIL");
-    }
-  }
-
-  if(gattBusy())return;
-  // Read optional F99A only when we have a fresh nonzero speed.
-  // Place between existing F912 refresh and F902; no two queries overlap.
-  // On standstill (raw speed 0), never request daily-driving time.
-  if (hasOdometer && dailyDriveEnabled && !diagnosticsPaused &&
-      state == ST_ODOMETER_OK && speedValid && speedRaw > 0 &&
-      (uint32_t)(millis() - speedLastOkMs) <= SPEED_STALE_MS &&
-      tachoCredits > 0 &&
-      (int32_t)(millis() - nextDailyDriveAtMs) >= 0)
-  {
-    sendDailyDriveRequest();
-  }
-
-  if(gattBusy())return;
-  if (!diagnosticsPaused && state == ST_WAIT_DAILY &&
-      (uint32_t)(millis() - requestStartMs) > DAILY_DRIVE_TIMEOUT_MS)
-  {
-    diagLog(EV_TIMEOUT,0xF99A);
-    dailyDriveUnavailable("F99A timeout"); // no retry or BLE reset
-  }
-
-  if (state == ST_ODOMETER_OK && speedPollingEnabled &&
-      !diagnosticsPaused &&
-      !manualOdoPending && tachoCredits > 0 &&
-      (int32_t)(millis() - nextSpeedRequestAt) >= 0)
-  {
-    sendSpeedRequest();
-  }
-  if(gattBusy())return;
-  if (!diagnosticsPaused && state == ST_WAIT_SPEED && f902GraceUntilMs == 0 &&
-      (uint32_t)(millis() - requestStartMs) > SPEED_TIMEOUT_MS)
-  {
-    Serial.println("F902 timeout; begin late response grace");
-    speedReadFailed(0, true, false);
-  }
-
-  if (!diagnosticsPaused && state == ST_WAIT_REST &&
-      (uint32_t)(millis() - requestStartMs) > REST_PROBE_TIMEOUT_MS)
-  {
-    diagLog(EV_TIMEOUT,0xF997);
-    Serial.println("F997 one-shot TIMEOUT; no retry");
-    finishRestProbe("F997 TIMEOUT", "Brak odpowiedzi",
-                    "Bez powtarzania", "START bez zmian", "");
-  }
-
-  // If incoming F902 updates stop, remove the last speed from the screen.
-  // Redraw once, not continuously.
-  if (speedValid && !speedStaleDrawn &&
-      (uint32_t)(millis() - speedLastOkMs) > SPEED_STALE_MS)
-  {
-    speedStaleDrawn = true;
-    showSpeedAndOdometer();
-  }
-
-  // ========================================================
-  // TIMEOUT F912
-  // ========================================================
-
-  if (state == ST_WAIT_ODOMETER &&
-      (uint32_t)(millis() - requestStartMs) >
-        (hasOdometer ? ODO_PERIODIC_TIMEOUT_MS : 1500UL))
-  {
-    if (hasOdometer)
-      stopDiagnosticPolling("F912 TIMEOUT");
-    else if (!fallbackStartCommUsed)
-    {
-      // Preserve the tested 23.11 first-read StartCommunication fallback.
-      fallbackStartCommUsed = true;
-      Serial.println("F912 startup timeout -> StartCommunication");
-      if (!sendStartCommunication())
-        stopDiagnosticPolling("STARTCOMM TX");
-    }
-    else
-      stopDiagnosticPolling("FIRST F912");
-  }
-
-  // ========================================================
-  if(gattBusy())return;
-  // TIMEOUT START COMM
-  // ========================================================
-
-  if (!diagnosticsPaused && state == ST_WAIT_STARTCOMM &&
-      (uint32_t)(millis() - requestStartMs) > 1500UL)
-  {
-    stopDiagnosticPolling("STARTCOMM TIMEOUT");
-  }
-
-
-  // ========================================================
-  // ========================================================
-  // DISCONNECT
-  // ========================================================
-
-  // GAP events are handled at the top of loop before FIFO and Credits.
-
-  // ========================================================
-  // PAIRING INFO
-  // ========================================================
-
-  if (passkeyShown)
-  {
-    passkeyShown = false;
-
+  if(passkeyShown) {
+    passkeyShown=false;
     char buf[16];
-
-    snprintf(
-      buf,
-      sizeof(buf),
-      "%06lu",
-      (unsigned long)
-        pairingPasskey
-    );
-
-    showMessage(
-      "BLE PAIRING",
-      "Kod:",
-      String(buf),
-      "Potwierdz w tacho"
-    );
+    snprintf(buf,sizeof(buf),"%06lu",(unsigned long)pairingPasskey);
+    showMessage("BLE PAIRING","Kod:",String(buf),"Potwierdz w tacho");
   }
-
-  if (passkeyEntryRequested)
-  {
-    passkeyEntryRequested = false;
-
-    showMessage(
-      "BLE PAIRING",
-      "Tacho chce PIN",
-      "do wpisania",
-      "zatrzymaj test"
-    );
+  if(passkeyEntryRequested) {
+    passkeyEntryRequested=false;
+    showMessage("BLE PAIRING","Tacho chce PIN","do wpisania","zatrzymaj test");
   }
-
-
-  // ========================================================
-  // CONFIRM
-  // ========================================================
-
-  // Encoder PUSH is otherwise unused during normal running.
-  // Send exactly one F997 only on a fresh zero-speed tachograph reading.
-  if (pressed(PIN_ENC_PUSH, lastEncoderPush, encoderPushChangeMs) &&
-      !diagnosticsPaused && hasOdometer && speedValid && speedRaw == 0 &&
-      (uint32_t)(millis() - speedLastOkMs) <= SPEED_STALE_MS &&
-      client != nullptr && client->isConnected())
-    restProbePending = true;
-
-  if (pressed(
-        PIN_CONFIRM,
-        lastConfirm,
-        confirmChangeMs))
-  {
-    // While stopped, CONFIRM is read-only log review, never bond erase.
-    if (diagnosticsPaused || state == ST_ERROR || client == nullptr || !client->isConnected())
-    {
-      diagShowLog();
-    }
-    else if (!diagnosticsPaused &&
-             (state == ST_DIAG_READY ||
-         state == ST_ODOMETER_OK ||
-         state == ST_WAIT_SPEED ||
-         state == ST_ERROR) &&
-        client != nullptr &&
-        client->isConnected())
-    {
-      // A pending F902 response must not overlap an F912 query.
-      if (state == ST_WAIT_SPEED || tachoCredits <= 0)
-        manualOdoPending = true;
-      else
-      {
-        manualOdoPending = false;
-        fallbackStartCommUsed = false;
-        firstReadSent = true;
-        if (!sendOdometerRequest()) stopDiagnosticPolling("MANUAL F912 TX");
-      }
-    }
-  }
-
-
-  // ========================================================
-  if(gattBusy())return;
-  // BACK - PELNE PONOWNE POLACZENIE
-  // ========================================================
-
-  if (pressed(
-        PIN_BACK,
-        lastBack,
-        backChangeMs))
-  {
-    restartConnection();
-  }
-
-
   delay(2);
 }
