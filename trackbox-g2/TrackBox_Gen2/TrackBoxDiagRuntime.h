@@ -64,7 +64,7 @@ static void diagLog(uint8_t kind,uint16_t code=0,uint16_t aux=0) {
   const uint8_t flags=(transportConfigured?1:0)|(diagnosticsPaused?2:0)|
     (bleGapDisconnectSeen?4:0)|(bleClosePending?8:0)|(speedValid?16:0);
   if(kind==EV_TX_BEGIN)diagRtc.lastTx=code;
-  if(kind==EV_RX_FRAME && code>=0xF000)diagRtc.lastRx=code;
+  if(kind==EV_RX_FRAME && (code>=0xF000 || code==0xC1 || (code&0xFF00)==0x7F00))diagRtc.lastRx=code;
   if(kind==EV_GAP_EVENT)diagRtc.gapReason=bleLastGapReason;
   diagRtc.closeResult=(uint8_t)itsCloseResult;
   Event e{millis(),(int32_t)tachoCredits,code,aux,kind,(uint8_t)state,q,flags};
@@ -77,7 +77,7 @@ static void diagReason(const char* reason) {
 }
 static void diagDump(const Trace& t) {
   if(!valid(t))return;
-  Serial.printf("REC 27.14 boot=%lu startReset=%ld endReset=%ld uptime=%lu ms source=%u reason=%s lastTX=%04X lastRX=%04X GAP=%ld ITS=%u minHeap=%lu\n",
+  Serial.printf("REC 27.15 boot=%lu startReset=%ld endReset=%ld uptime=%lu ms source=%u reason=%s lastTX=%04X lastRX=%04X GAP=%ld ITS=%u minHeap=%lu\n",
     (unsigned long)t.boot,(long)t.bootReason,(long)t.endResetReason,(unsigned long)t.uptimeMs,
     t.source,t.reason,(unsigned)t.lastTx,(unsigned)t.lastRx,(long)t.gapReason,t.closeResult,(unsigned long)t.minHeap);
   for(uint16_t i=0;i<t.count;i++){
@@ -197,14 +197,14 @@ static void diagRecorderService() {
   }
 }
 static void diagShowIdle() {
-  showMessage("REC 27.14",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
+  showMessage("REC 27.15",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
     !diagStorageOk?"NVS BLAD - STOP":diagDirty?"Sesja niezamknieta":"BLE czeka na BACK",
     "CONF = LOG",!diagStorageOk?"Nie lacz":diagDirty?"BACK po 60s":"BACK na postoju");
 }
 static void diagShowLog() {
   const Trace& t=diagArchiveValid?diagArchived:diagRtc;
   if(!valid(t) || !t.started) {
-    showMessage("REC 27.14",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
+    showMessage("REC 27.15",String("BOOT ")+diagBootCount+" "+resetLabel(diagBootReason),
       "Brak zapisu sesji",diagDirty?"Sesja niezamknieta":"BLE nieaktywny","BACK na postoju");
     return;
   }
@@ -216,7 +216,7 @@ static void diagShowLog() {
     snprintf(l1,sizeof(l1),"BOOT %lu R:%ld",(unsigned long)diagBootCount,(long)diagBootReason);
     snprintf(l2,sizeof(l2),"UP:%lus SRC:%s",(unsigned long)(t.uptimeMs/1000),t.source==1?"RTC":t.source==2?"NVS":"STOP");
     snprintf(l3,sizeof(l3),"TX:%04X RX:%04X",(unsigned)t.lastTx,(unsigned)t.lastRx);
-    showMessage("REC 27.14 LOG",l1,l2,l3,"CONF = dalej");
+    showMessage("REC 27.15 LOG",l1,l2,l3,"CONF = dalej");
     diagDump(t);
   } else if(page==1) {
     char l2[24],l3[24],l4[24];
@@ -246,7 +246,7 @@ static void diagShowLog() {
       int32_t idx=(int32_t)t.count-1-(page-2)*3-j;
       if(idx<0)break;
       const Event& e=at(t,(uint16_t)idx);
-      if(e.kind==EV_TX_RESULT||e.kind==EV_CREDIT_RESULT||e.kind==EV_CLOSE_WRITE)
+      if(e.kind==EV_TX_RESULT||e.kind==EV_CREDIT_RESULT||e.kind==EV_CLOSE_WRITE||e.kind==EV_SECURE_RESULT)
         snprintf(lines[j],sizeof(lines[j]),"%lus %s %04X/%04X",(unsigned long)(e.ms/1000),eventName(e.kind),e.code,e.aux);
       else snprintf(lines[j],sizeof(lines[j]),"%lus %s %04X",(unsigned long)(e.ms/1000),eventName(e.kind),e.code);
     }

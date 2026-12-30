@@ -48,6 +48,16 @@ jobs:
             g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/odo_only_27_14_test.cpp -o /tmp/odo_only_test
             /tmp/odo_only_test
             python3 trackbox-g2/tests/odo_only_27_14_source.py
+          elif grep -q '2026.12.30.27.15-INIT-SEC-F912-15MIN-TEST' trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino; then
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/flight_recorder_27_12_test.cpp -o /tmp/recorder_test
+            /tmp/recorder_test
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/gatt_guard_27_13_test.cpp -o /tmp/gatt_test
+            /tmp/gatt_test
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/odo_only_27_14_test.cpp -o /tmp/odo_only_test
+            /tmp/odo_only_test
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/init_sec_27_15_test.cpp -o /tmp/init_sec_test
+            /tmp/init_sec_test
+            python3 trackbox-g2/tests/init_sec_27_15_source.py
           else
             echo "Firmware version has no dedicated PR checks; compile still required."
           fi
