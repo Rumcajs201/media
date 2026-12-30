@@ -40,6 +40,14 @@ jobs:
             g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/flight_recorder_27_12_test.cpp -o /tmp/recorder_test
             /tmp/recorder_test
             python3 -c 'from pathlib import Path; s=Path("trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino").read_text(); assert s.count("startEverything();")==1 and "if(diagPermitBack())startEverything();" in s and s.index("if(!diagStart())")<s.index("const bool found=findTachograph()") and "deleteAllBonds()" not in s and s.count("client->disconnect()")==1'
+          elif grep -q '2026.12.30.27.14-F912-ONLY-15MIN-TEST' trackbox-g2/TrackBox_Gen2/TrackBox_Gen2.ino; then
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/flight_recorder_27_12_test.cpp -o /tmp/recorder_test
+            /tmp/recorder_test
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/gatt_guard_27_13_test.cpp -o /tmp/gatt_test
+            /tmp/gatt_test
+            g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 trackbox-g2/tests/odo_only_27_14_test.cpp -o /tmp/odo_only_test
+            /tmp/odo_only_test
+            python3 trackbox-g2/tests/odo_only_27_14_source.py
           else
             echo "Firmware version has no dedicated PR checks; compile still required."
           fi
