@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_random.h>
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <NimBLEDevice.h>
@@ -16,7 +17,7 @@
 
 // Parsed by GitHub Actions only; intentionally not used at runtime.
 static const char* TB_FW_VERSION =
-  "2026.12.30.27.14-F912-ONLY-15MIN-TEST";
+  "2026.12.30.27.15-INIT-SEC-F912-15MIN-TEST";
 
 // ============================================================
 // TrackBox Gen2 - Stoneridge SE5000 diagnostic tester
@@ -212,9 +213,10 @@ bool speedRetryPending = false;
 uint32_t speedRetryAttempts = 0;
 static const uint32_t SPEED_STALE_MS = 6000;
 
-// Automatic F912 refresh: 2-second cadence without interrupting F902.
-// On periodic failure retry later; never send StartCommunication as fallback.
+// Prototype: one startup handshake, then F912 at 15-minute intervals.
+// On any failure stop; never send StartCommunication as fallback.
 static tbodo::Schedule odoSchedule;
+static tbodo::Startup startup;
 static uint32_t odoLastShownSec = UINT32_MAX;
 static const uint32_t ODO_RETRY_MS = 6000;
 static const uint32_t ODO_PERIODIC_TIMEOUT_MS = 3500;
@@ -366,6 +368,10 @@ volatile bool passkeyShown = false;
 volatile uint32_t pairingPasskey = 0;
 
 volatile bool passkeyEntryRequested = false;
+static uint16_t pairingConn = UINT16_MAX;
+static portMUX_TYPE pairingMux=portMUX_INITIALIZER_UNLOCKED;
+static bool sessionSecurityFault=false;
+static const uint32_t SECURITY_WAIT_MS=30000UL;
 
 // Instrumentacja RX: tylko liczniki i OLED przy bledzie.
 // Bez zmian w ramkach, subskrypcjach i sekwencji F912.
@@ -468,9 +474,26 @@ static int gattWriteCB(uint16_t conn, const struct ble_gatt_error* error,
   portEXIT_CRITICAL(&gattMux);
   return 0; // callback records only; no GATT calls, display, logging, or flash here
 }
+static uint16_t linkSecurityFlags() {
+  if(!client || !client->isConnected() || bleGapDisconnectSeen)return 0;
+  const NimBLEConnInfo info=client->getConnInfo();
+  if(info.getConnHandle()!=client->getConnHandle())return 0;
+  return (info.isEncrypted()?1:0)|(info.isAuthenticated()?2:0)|
+         (info.isBonded()?4:0)|(uint16_t(info.getSecKeySize())<<8);
+}
+static bool linkSecurityOk() {
+  const uint16_t f=linkSecurityFlags();
+  return tbodo::securityOk(f&1,f&2,f&4,uint8_t(f>>8));
+}
 static bool submitGatt(tbgatt::Kind kind, NimBLERemoteCharacteristic* ch,
                        const uint8_t* data, uint16_t len, uint16_t code) {
   if(gattTransportFailed||bleGapDisconnectSeen||!client||!client->isConnected()||!ch||!data||!len)return false;
+  if(!linkSecurityOk()) {
+    sessionSecurityFault=true;
+    gattTransportFailed=true;
+    diagLog(EV_SECURE_RESULT,0,linkSecurityFlags());
+    return false;
+  }
   const uint16_t conn=client->getConnHandle();
   portENTER_CRITICAL(&gattMux); uint32_t ticket=gattGuard.begin(kind,conn,code,millis()); portEXIT_CRITICAL(&gattMux);
   if(!ticket)return false;
@@ -530,7 +553,7 @@ static void abandonGattOnGap() {
 
 void showDiagReady()
 {
-  showMessage("F912 15 MIN", "BLE / ITS OK", "Pierwszy odczyt...");
+  showMessage("F912 15 MIN", "BLE / ITS OK", "StartCommunication");
 }
 
 void showOdometerOnly()
@@ -783,6 +806,7 @@ void closeItsSession()
 void beginControlledBleClose(const char* reason)
 {
   odoSchedule.stop();
+  startup.stop();
   if (bleClosePending || bleCloseUnconfirmed) return;
   diagReason(reason);
   diagLog(EV_CLOSE_BEGIN);
@@ -870,6 +894,7 @@ void showF902Trace()
 void stopDiagnosticPolling(const char* reason)
 {
   odoSchedule.stop();
+  startup.stop();
   if (diagnosticsPaused) return;
   diagReason(reason);
   diagLog(EV_FAULT);
@@ -1253,12 +1278,16 @@ bool sendDiagPacket(
 
   // Smart Tachograph V2 ITS Transport Protocol, sec. 4.6.4:
   // First BLE packet: [totalPackets=1][packetNumber=1][diagnostic data].
-  // The single permitted F912 request fits one minimum-MTU packet.
+  // Both permitted requests (one startup and F912) fit one minimum-MTU packet.
   // Min ATT_MTU=23, ATT overhead=3 => 20 value bytes;
   // the 2 packet-info bytes leave up to 18 diagnostic bytes.
-  if (!tbodo::allowedRequest(data,length) || !odoSchedule.waiting())
+  const bool permittedStart = state==ST_WAIT_STARTCOMM && startup.waiting() &&
+                              tbodo::allowedStartRequest(data,length);
+  const bool permittedOdo = state==ST_WAIT_ODOMETER && startup.ready(millis()) &&
+                            odoSchedule.waiting() && tbodo::allowedRequest(data,length);
+  if (!permittedStart && !permittedOdo)
   {
-    Serial.println("TX BLOCKED: only scheduled F912 is allowed");
+    Serial.println("TX BLOCKED: only one startup or scheduled F912");
     return false;
   }
 
@@ -1288,16 +1317,27 @@ bool sendDiagPacket(
 // Liczymy go programowo.
 // ============================================================
 
+bool sendInitialCommunication()
+{
+  if(diagnosticsPaused || gattBusy() || state!=ST_DIAG_READY ||
+     !startup.begin())return false;
+  state=ST_WAIT_STARTCOMM;
+  requestStartMs=millis();
+  if(!sendDiagPacket(tbodo::START_REQUEST,sizeof(tbodo::START_REQUEST)))return false;
+  showMessage("F912 15 MIN","START COMM...","Czekam na C1","Bez auto-retry");
+  return true;
+}
+
 bool sendOdometerRequest()
 {
-  // No other DID, StartCommunication, manual read, or automatic retry.
+  // Startup must be confirmed; no other DID, manual read, or retry.
   if (diagnosticsPaused || gattBusy() ||
       (state!=ST_DIAG_READY && state!=ST_ODOMETER_OK) ||
-      !odoSchedule.begin(millis())) return false;
+      !startup.ready(millis()) || !odoSchedule.begin(millis())) return false;
   periodicOdoInFlight = hasOdometer;
   firstReadSent = true;
-  if (!sendDiagPacket(tbodo::REQUEST,sizeof(tbodo::REQUEST))) return false;
   state = ST_WAIT_ODOMETER;
+  if (!sendDiagPacket(tbodo::REQUEST,sizeof(tbodo::REQUEST))) return false;
   requestStartMs = millis(); // serviceGattWrite restarts timer on ATT ACK.
   showOdometerOnly();
   return true;
@@ -1382,50 +1422,35 @@ class TachoClientCallbacks
   }
 
 
-  void onConfirmPasskey(
-    NimBLEConnInfo& connInfo,
-    uint32_t pin
-  ) override
+  void onConfirmPasskey(NimBLEConnInfo& connInfo, uint32_t pin) override
   {
-    pairingPasskey = pin;
-
-    passkeyShown = true;
-
-    Serial.println();
-    Serial.println(
-      "=== NUMERIC COMPARISON ==="
-    );
-
-    Serial.printf(
-      "PIN: %06lu\n",
-      (unsigned long)pin
-    );
-
-    Serial.println(
-      "Potwierdz ten sam kod na tachografie."
-    );
-
-    // Poniewaz to my uruchomilismy polaczenie
-    // do znalezionego SE5000, lokalnie akceptujemy.
-    NimBLEDevice::injectConfirmPasskey(
-      connInfo,
-      true
-    );
+    // The main task displays the number; only a fresh physical CONF can
+    // accept it after the operator compares both screens.
+    portENTER_CRITICAL(&pairingMux);
+    pairingPasskey=pin;
+    pairingConn=connInfo.getConnHandle();
+    passkeyShown=true;
+    portEXIT_CRITICAL(&pairingMux);
   }
 
-
-  void onPassKeyEntry(
-    NimBLEConnInfo& connInfo
-  ) override
+  void onPassKeyEntry(NimBLEConnInfo& connInfo) override
   {
-    passkeyEntryRequested = true;
-
-    Serial.println();
-    Serial.println(
-      "TACHO WYMAGA WPISANIA PIN DO ESP."
-    );
+    (void)connInfo;
+    portENTER_CRITICAL(&pairingMux);
+    passkeyEntryRequested=true;
+    portEXIT_CRITICAL(&pairingMux);
   }
 
+  uint32_t onPassKeyDisplay(NimBLEConnInfo& connInfo) override
+  {
+    (void)connInfo;
+    // Legacy display/input pairing is not supported by this prototype.
+    // The main task aborts; no data is sent using this path.
+    portENTER_CRITICAL(&pairingMux);
+    passkeyEntryRequested=true;
+    portEXIT_CRITICAL(&pairingMux);
+    return esp_random() % 1000000UL; // undisplayed, unsupported challenge
+  }
 
   void onAuthenticationComplete(
     NimBLEConnInfo& connInfo
@@ -1565,6 +1590,61 @@ bool findTachograph()
 // CONNECT
 // ============================================================
 
+// Bounded authentication wait, only during explicit BACK startup. No
+// secureConnection retry path; no blind confirmation or bond clearing.
+bool pressed(uint8_t pin, bool& lastState, uint32_t& changeMs);
+static bool secureLinkOnce()
+{
+  portENTER_CRITICAL(&pairingMux);
+  passkeyShown=false;passkeyEntryRequested=false;pairingConn=UINT16_MAX;
+  portEXIT_CRITICAL(&pairingMux);
+  const uint16_t handle=client->getConnHandle();
+  if(linkSecurityOk())return true;
+  int rc=0;
+  if(!NimBLEDevice::startSecurity(handle,&rc)) {
+    Serial.printf("SEC start rc=%d\n",rc);
+    return false;
+  }
+  const uint32_t started=millis();
+  bool asking=false,challengeSeen=false;
+  lastBack=digitalRead(PIN_BACK);
+  backChangeMs=millis();
+  lastConfirm=digitalRead(PIN_CONFIRM);
+  confirmChangeMs=millis();
+  while(client->isConnected() && !bleGapDisconnectSeen &&
+        uint32_t(millis()-started)<SECURITY_WAIT_MS) {
+    bool offered=false, unsupported=false;
+    uint32_t number=0;uint16_t offeredHandle=UINT16_MAX;
+    portENTER_CRITICAL(&pairingMux);
+    offered=passkeyShown;passkeyShown=false;
+    unsupported=passkeyEntryRequested;
+    number=pairingPasskey;offeredHandle=pairingConn;
+    portEXIT_CRITICAL(&pairingMux);
+    if(unsupported || (offered && offeredHandle!=handle))return false;
+    if(offered) {
+      if(challengeSeen)return false; // do not confirm multiple challenges
+      challengeSeen=true;
+      char buf[12];
+      snprintf(buf,sizeof(buf),"%06lu",(unsigned long)number);
+      showMessage("POROWNAJ KOD",String(buf),"Taki sam w tacho?","CONF=TAK BACK=NIE");
+      lastConfirm=digitalRead(PIN_CONFIRM);
+      confirmChangeMs=millis();
+      asking=true;
+    }
+    if(pressed(PIN_BACK,lastBack,backChangeMs))return false;
+    if(asking && pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs)) {
+      NimBLEConnInfo info=client->getConnInfo();
+      if(info.getConnHandle()!=handle || !client->isConnected() ||
+         bleGapDisconnectSeen || !NimBLEDevice::injectConfirmPasskey(info,true))return false;
+      asking=false;
+      showMessage("BLE SECURITY","Czekam na tacho","Bez auto-retry");
+    }
+    if(!asking && linkSecurityOk())return true;
+    delay(20); // bounded wait; all BLE callbacks run on the NimBLE task
+  }
+  return false;
+}
+
 bool connectTachograph()
 {
   state = ST_CONNECT;
@@ -1601,9 +1681,8 @@ bool connectTachograph()
     200
   );
 
-  client->setConnectTimeout(
-    10000
-  );
+  client->setConnectTimeout(10000);
+  client->setConnectRetries(0); // disable NimBLE 0x3E connection retry
 
   NimBLEAddress address(
     tachoAddress.c_str(),
@@ -1653,10 +1732,11 @@ bool connectTachograph()
   );
 
   diagLog(EV_SECURE_BEGIN);
-  bool secure =
-    client->secureConnection();
-  diagLog(EV_SECURE_RESULT,secure?1:0);
-  traceSecureOk = secure;
+  const bool secure=secureLinkOnce();
+  const uint16_t flags=linkSecurityFlags();
+  diagLog(EV_SECURE_RESULT,secure?1:0,flags);
+  Serial.printf("SEC flags=%04X (key size high byte, enc/auth/bond low bits)\n",flags);
+  traceSecureOk=secure;sessionSecurityFault=!secure;
 
   Serial.print(
     "secureConnection: "
@@ -1700,6 +1780,7 @@ bool connectTachograph()
 bool setupDiagnosticTransport()
 {
   state = ST_DIAG_SETUP;
+  if(!linkSecurityOk()) {sessionSecurityFault=true;return false;}
 
   showMessage(
     "TrackBox G2 DIAG",
@@ -1812,6 +1893,7 @@ bool setupDiagnosticTransport()
 
   delay(100);
 
+  if(!linkSecurityOk()) {sessionSecurityFault=true;return false;}
   itsOpenAttempted = true;
   if (!giveCreditsToTacho(32))
   {
@@ -1843,8 +1925,20 @@ bool setupDiagnosticTransport()
 void handleKwpFrame(const uint8_t* data, size_t length)
 {
   ++traceParseCount;
-  if (diagnosticsPaused || state != ST_WAIT_ODOMETER ||
-      !odoSchedule.waiting()) return; // unsolicited/late replies never change mileage.
+  if(diagnosticsPaused)return;
+  if(state==ST_WAIT_STARTCOMM && startup.waiting()) {
+    if(!tbodo::parseStart(data,length)) {
+      stopDiagnosticPolling("START COMM BAD RX");
+      return;
+    }
+    if(!startup.accept(millis())) {
+      stopDiagnosticPolling("START COMM STATE");return;
+    }
+    state=ST_DIAG_READY;
+    showMessage("F912 15 MIN","START C1 OK","Pierwszy odczyt...");
+    return;
+  }
+  if (state != ST_WAIT_ODOMETER || !odoSchedule.waiting()) return; // unsolicited/late replies never change mileage.
   printHex("RX F912: ",data,length);
   uint32_t raw=0;
   switch(tbodo::parse(data,length,raw)) {
@@ -1962,7 +2056,7 @@ void processCredits()
     if(!tbgatt::creditWithinBudget(tachoCredits)){stopDiagnosticPolling("CREDIT >4096 TEST");return;}
     Serial.printf("RX credits +%lu total=%d\\n",
                   (unsigned long)count, tachoCredits);
-    if (transportConfigured && tachoCredits > 0 && !firstReadSent && state!=ST_DIAG_READY)
+    if (transportConfigured && tachoCredits > 0 && !firstReadSent && state==ST_DIAG_SETUP)
     {
       state = ST_DIAG_READY;
       diagReadyMs = millis();
@@ -2032,6 +2126,8 @@ bool pressed(
 bool startEverything()
 {
   odoSchedule.reset();
+  startup.reset();
+  sessionSecurityFault=false;
   odoLastShownSec=UINT32_MAX;
   // Jedna proba polaczenia = jeden zestaw licznikow.
   portENTER_CRITICAL(&rxMux);
@@ -2214,6 +2310,7 @@ bool startEverything()
 
 void restartConnection()
 {
+  if(sessionSecurityFault){showMessage("BLE AUTH STOP","Retry zablokowane","CONF=LOG","Nie resetuj tacho");return;}
   if(gattBusy()||gattTransportFailed){showMessage("GATT STOP","Retry zablokowane","CONF=LOG","Nie resetuj tacho");return;}
   Serial.println("=== MANUAL RESTART CONNECTION ===");
 
@@ -2387,8 +2484,8 @@ void setup()
   // No Wi-Fi or new diagnostic identifiers are initialized in normal mode.
   showMessage(
     "TrackBox G2",
-    "REC 27.14",
-    "F912 CO 15 MIN",
+    "REC 27.15",
+    "INIT + F912 15MIN",
     "BLE TEST"
   );
   delay(1200);
@@ -2433,11 +2530,7 @@ void setup()
 
 
   // Bonding + Secure Connections
-  NimBLEDevice::setSecurityAuth(
-    true,
-    false,
-    true
-  );
+  NimBLEDevice::setSecurityAuth(true,true,true); // bonding, MITM, LE secure connections
 
 
   // Numeric comparison mozliwe
@@ -2482,6 +2575,7 @@ void consumeGapDisconnect()
 {
   if (!disconnected) return;
   odoSchedule.stop();
+  startup.stop();
   disconnected = false;
   abandonGattOnGap();
   diagLog(EV_GAP_EVENT,(uint16_t)bleLastGapReason,(uint16_t)itsCloseResult);
@@ -2498,6 +2592,19 @@ void consumeGapDisconnect()
   transportConfigured = false;
   state = ST_ERROR;
   expectedDisconnect = false;
+  if(bleLastGapReason==0x205 || bleLastGapReason==0x206 || bleLastGapReason==0x20E)
+    sessionSecurityFault=true;
+  if(sessionSecurityFault) {
+    bleCloseUnconfirmed=true;
+    if(!diagRtc.reason[0])diagReason("BLE AUTH / GAP");
+    diagLog(EV_FAULT);
+    // Preserve the original TIMEOUT reason plus GAP code; never open another
+    // session after an authentication failure until reviewed.
+    diagFinish(false);
+    showMessage("BLE AUTH STOP",String("GAP: ")+bleLastGapReason,
+                "CONF=LOG","Bez ponawiania");
+    return;
+  }
   const bool itsSafe = !gattTransportFailed && (!itsOpenAttempted || itsCloseResult == ITS_CLOSE_ATT_OK ||
                        itsCloseResult == ITS_CLOSE_PEER);
   // Local GAP event must NOT unlock failed or unknown ITS close.
@@ -2542,12 +2649,17 @@ void loop()
   const uint32_t now=millis();
   // A zero-credit balance in the 15-minute idle period is not a fault.
   // Only wait for credits when an actual scheduled read is due.
-  if(!diagnosticsPaused && transportConfigured && odoSchedule.due(now) && tachoCredits<=0) {
+  if(!diagnosticsPaused && transportConfigured && !startup.waiting() && odoSchedule.due(now) && tachoCredits<=0) {
     if(!creditWaitActive) {creditWaitActive=true; creditWaitStartedMs=now;}
     else if(uint32_t(now-creditWaitStartedMs)>=tbodo::CREDIT_TIMEOUT_MS)
-      stopDiagnosticPolling("F912 CREDIT STALL");
+      stopDiagnosticPolling("ITS CREDIT STALL");
   } else creditWaitActive=false;
 
+  if(!diagnosticsPaused && state==ST_WAIT_STARTCOMM &&
+      uint32_t(now-requestStartMs)>=tbodo::START_TIMEOUT_MS) {
+    diagLog(EV_TIMEOUT,0x81);
+    stopDiagnosticPolling("START COMM TIMEOUT");
+  }
   if(!diagnosticsPaused && state==ST_WAIT_ODOMETER &&
       uint32_t(now-requestStartMs)>=tbodo::RESPONSE_TIMEOUT_MS) {
     diagLog(EV_TIMEOUT,0xF912);
@@ -2561,26 +2673,19 @@ void loop()
   if(pressed(PIN_CONFIRM,lastConfirm,confirmChangeMs) && diagnosticsPaused)diagShowLog();
   if(pressed(PIN_BACK,lastBack,backChangeMs)) {restartConnection(); return;}
 
-  if(!diagnosticsPaused && transportConfigured &&
-      tachoCredits>0 && odoSchedule.due(now) &&
-      (state==ST_ODOMETER_OK ||
-       (state==ST_DIAG_READY && uint32_t(now-diagReadyMs)>700UL))) {
-    if(!sendOdometerRequest())stopDiagnosticPolling("F912 TX FAIL");
+  if(!diagnosticsPaused && transportConfigured && tachoCredits>0) {
+    if(state==ST_DIAG_READY && startup.mayStart() &&
+        uint32_t(now-diagReadyMs)>=tbodo::ITS_SETTLE_MS) {
+      if(!sendInitialCommunication())stopDiagnosticPolling("START COMM TX FAIL");
+    } else if((state==ST_DIAG_READY || state==ST_ODOMETER_OK) &&
+        startup.ready(now) && odoSchedule.due(now)) {
+      if(!sendOdometerRequest())stopDiagnosticPolling("F912 TX FAIL");
+    }
   }
   if(gattBusy())return;
 
   if(!diagnosticsPaused && state==ST_ODOMETER_OK &&
       odoSchedule.secondsLeft(now)!=odoLastShownSec)showOdometerOnly();
 
-  if(passkeyShown) {
-    passkeyShown=false;
-    char buf[16];
-    snprintf(buf,sizeof(buf),"%06lu",(unsigned long)pairingPasskey);
-    showMessage("BLE PAIRING","Kod:",String(buf),"Potwierdz w tacho");
-  }
-  if(passkeyEntryRequested) {
-    passkeyEntryRequested=false;
-    showMessage("BLE PAIRING","Tacho chce PIN","do wpisania","zatrzymaj test");
-  }
   delay(2);
 }
